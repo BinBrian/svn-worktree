@@ -1,0 +1,78 @@
+from contextlib import redirect_stderr
+import io
+import sys
+import unittest
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+
+from svnwt.process import Error, run
+from svnwt.cli import main
+
+
+class ProcessOutputTests(unittest.TestCase):
+    def test_progress_preserves_all_native_lines_exactly_once(self):
+        lines = ["A    source/one.txt", "A    source/two.txt", "Checked out revision 10."]
+        script = "\n".join(f"print({line!r}, flush=True)" for line in lines)
+        output = io.StringIO()
+        with redirect_stderr(output):
+            run([sys.executable, "-c", script], progress=True)
+        self.assertEqual(output.getvalue().splitlines(), lines)
+
+    def test_progress_preserves_error_diagnostics(self):
+        script = "import sys; print('A    source/one.txt', flush=True); print('svn: test error', file=sys.stderr, flush=True); sys.exit(3)"
+        output = io.StringIO()
+        with redirect_stderr(output), self.assertRaisesRegex(Error, "svn: test error"):
+            run([sys.executable, "-c", script], progress=True)
+        self.assertEqual(output.getvalue().splitlines(), ["A    source/one.txt", "svn: test error"])
+
+    def test_progress_does_not_repeat_single_line(self):
+        output = io.StringIO()
+        with redirect_stderr(output):
+            run([sys.executable, "-c", "print('Checked out revision 10.')"], progress=True)
+        self.assertEqual(output.getvalue().splitlines(), ["Checked out revision 10."])
+
+    def test_carriage_return_progress_is_forwarded_before_process_finishes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            flag = Path(temporary) / "progress-seen"
+            class Output(io.StringIO):
+                def write(self, text):
+                    if "working" in text:
+                        flag.touch()
+                    return super().write(text)
+            script = f"""import pathlib, sys, time
+flag = pathlib.Path({str(flag)!r})
+sys.stdout.write('working\\r')
+sys.stdout.flush()
+deadline = time.monotonic() + 2
+while not flag.exists() and time.monotonic() < deadline:
+    time.sleep(0.005)
+sys.exit(0 if flag.exists() else 3)
+"""
+            output = Output()
+            with redirect_stderr(output):
+                run([sys.executable, "-c", script], progress=True)
+            self.assertEqual(output.getvalue(), "working\r")
+
+    def test_cli_does_not_replay_already_streamed_error_output(self):
+        output = io.StringIO()
+        def execute(args):
+            return run([sys.executable, "-c", "import sys; print('native diagnostic', flush=True); sys.exit(3)"], progress=True)
+        with patch("svnwt.cli.execute", side_effect=execute), redirect_stderr(output):
+            self.assertEqual(main(["init"]), 1)
+        self.assertEqual(output.getvalue().count("native diagnostic"), 1)
+
+    def test_native_crlf_is_not_translated_into_duplicate_carriage_returns(self):
+        buffer = io.BytesIO()
+        output = io.TextIOWrapper(buffer, encoding="utf-8", newline="\r\n")
+        try:
+            with redirect_stderr(output):
+                run([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'one\\r\\ntwo\\r\\n')"], progress=True)
+            output.flush()
+            self.assertEqual(buffer.getvalue(), b"one\r\ntwo\r\n")
+        finally:
+            output.detach()
+
+
+if __name__ == "__main__":
+    unittest.main()

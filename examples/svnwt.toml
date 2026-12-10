@@ -1,0 +1,6 @@
+[svn]
+url = "https://svn.example.com/project/trunk"
+
+[workspace]
+primary = "server"
+worktrees = "worktrees"
