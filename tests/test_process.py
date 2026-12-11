@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 from svnwt import __version__
 from svnwt.process import Error, git, run
+from svnwt.project import _hide_dir_on_windows
 from svnwt.cli import main, parser
 
 
@@ -93,6 +95,17 @@ sys.exit(0 if flag.exists() else 3)
             self.assertIn(command, help_text)
         self.assertIn("Initialize baseline repo", help_text)
         self.assertIn("Transfer text-only changes", help_text)
+
+    def test_hide_dir_warns_to_stderr_on_failure_without_raising(self):
+        if os.name != "nt":
+            return
+        with tempfile.TemporaryDirectory() as temporary:
+            missing = Path(temporary) / "does-not-exist"
+            err = io.StringIO()
+            with redirect_stderr(err):
+                _hide_dir_on_windows(missing)
+            self.assertIn("warning:", err.getvalue())
+            self.assertIn("could not read attributes", err.getvalue())
 
 
 if __name__ == "__main__":

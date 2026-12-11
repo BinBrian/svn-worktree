@@ -52,6 +52,30 @@ def atomic_write_bytes(path, content):
         raise
 
 
+def _hide_dir_on_windows(path):
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_attrs = kernel32.GetFileAttributesW
+        set_attrs = kernel32.SetFileAttributesW
+        get_attrs.argtypes = [ctypes.c_wchar_p]
+        get_attrs.restype = ctypes.c_uint32
+        set_attrs.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+        set_attrs.restype = ctypes.c_int
+        attrs = get_attrs(str(path))
+        if attrs == 0xFFFFFFFF:
+            err = ctypes.WinError(ctypes.get_last_error())
+            print(f"[svnwt] warning: could not read attributes for {path}: {err}", file=sys.stderr, flush=True)
+            return
+        if not (attrs & 0x02) and not set_attrs(str(path), attrs | 0x02):
+            err = ctypes.WinError(ctypes.get_last_error())
+            print(f"[svnwt] warning: could not mark {path} hidden: {err}", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"[svnwt] warning: could not mark {path} hidden: {exc}", file=sys.stderr, flush=True)
+
+
 def save(path, value):
     payload = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     atomic_write_bytes(path, payload)
@@ -198,6 +222,7 @@ class Project:
         if self.state_file.exists():
             state = self.state()
             self.doctor(full=False)
+            _hide_dir_on_windows(self.meta)
             return state["baseline"]
         if self.repo.exists():
             raise Error("Incomplete initialization: preserve .svnwt/repo for inspection")
@@ -213,6 +238,7 @@ class Project:
                 svn_dir.parent.mkdir(parents=True, exist_ok=True)
                 (stage / "wc").rename(svn_dir)
         self.sync(state)
+        _hide_dir_on_windows(self.meta)
         return state["baseline"]
 
     def sync(self, state=None):

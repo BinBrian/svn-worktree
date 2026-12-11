@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import unittest
 from unittest.mock import patch as mock_patch
@@ -129,12 +130,17 @@ class BaselineSyncTests(SvnwtTestCase):
         svn_dir = self.project.config.svn_path
         svn(self.root, "checkout", self.url, str(svn_dir))
         (svn_dir / "app.txt").write_bytes(b"local work must survive\n")
+        if os.name == "nt":
+            with self.project.lock(create_meta=True):
+                self.assertFalse(bool(os.stat(self.project.meta).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN))
         wt = self.initialize()
         self.assertEqual((wt / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
         self.assertEqual((svn_dir / "app.txt").read_bytes(), b"local work must survive\n")
         self.assertFalse((wt / "libs" / ".svn").exists())
         self.assertTrue((self.project.repo / ".svn").is_dir())
         self.assertTrue((self.project.repo / ".git").is_dir())
+        if os.name == "nt":
+            self.assertTrue(bool(os.stat(self.project.meta).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN))
         tracked = git(self.project.repo, "ls-files", "-z").decode().split("\0")
         self.assertFalse(any(".svn" in Path(path).parts or ".git" in Path(path).parts for path in tracked))
         commit = self.project.state()["baseline"]
