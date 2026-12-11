@@ -1,0 +1,105 @@
+import json
+import os
+import sys
+import unittest
+
+from svnwt.patch import apply, extract
+from svnwt.process import Error, git, run, svn
+from svnwt import svn as svn_api
+
+try:
+    from tests.support import SvnwtTestCase
+except ImportError:
+    from support import SvnwtTestCase
+
+
+class SvnGuardTests(SvnwtTestCase):
+    def test_rejects_binary_property_mode_file_dir_swap_and_unsafe_patch(self):
+        wt = self.initialize()
+        self.project.create("b")
+        if os.name == "nt":
+            git(wt, "update-index", "--chmod=+x", "app.txt")
+        else:
+            (wt / "app.txt").chmod(0o755)
+        with self.assertRaisesRegex(Error, "mode changes"):
+            extract(self.project, "a")
+        if os.name == "nt":
+            git(wt, "update-index", "--chmod=-x", "app.txt")
+        else:
+            (wt / "app.txt").chmod(0o644)
+        (wt / "binary.dat").write_bytes(b"\0new")
+        with self.assertRaises(Error):
+            extract(self.project, "a")
+        git(wt, "checkout", "--", "binary.dat")
+        # File->dir type replacement in one patch is rejected explicitly.
+        (wt / "app.txt").unlink()
+        (wt / "app.txt").mkdir()
+        (wt / "app.txt" / "child.txt").write_bytes(b"nested\n")
+        git(wt, "add", "--all")
+        swap_patch = extract(self.project, "a")
+        with self.assertRaisesRegex(Error, "File/directory type replacement"):
+            apply(self.project, "b", swap_patch)
+        svn_dir = self.project.config.svn_path
+        svn(svn_dir, "propset", "custom", "value", "app.txt")
+        with self.assertRaises(Error):
+            extract(self.project, "svn")
+        bad = b"diff --git a/.svn/evil b/.svn/evil\nnew file mode 100644\n--- /dev/null\n+++ b/.svn/evil\n@@ -0,0 +1 @@\n+bad\n"
+        with self.assertRaises(Error):
+            apply(self.project, "b", bad)
+        self.assertFalse((self.project.workspace("b") / ".svn").exists())
+        bad_symlink_del = b"diff --git a/app.txt b/app.txt\ndeleted file mode 120000\n--- a/app.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n"
+        with self.assertRaisesRegex(Error, "unsupported"):
+            apply(self.project, "b", bad_symlink_del)
+
+    def test_svn_rejects_special_symlink_nested_git_and_detects_prop_conflict(self):
+        self.initialize()
+        svn_dir = self.project.config.svn_path
+        # Property conflict must appear in dirty_paths for the file itself.
+        svn(svn_dir, "propset", "k", "v1", "app.txt")
+        svn(self.seed, "propset", "k", "v2", "app.txt")
+        svn(self.seed, "commit", "-m", "prop conflict")
+        svn(svn_dir, "update", "--accept", "postpone")
+        self.assertIn("app.txt", svn_api.dirty_paths(svn_dir))
+        with self.assertRaisesRegex(Error, "unsupported"):
+            extract(self.project, "svn", paths=["app.txt"])
+        # Nested .git committed to SVN must be rejected during sync.
+        (self.seed / "sub" / ".git").mkdir(parents=True)
+        (self.seed / "sub" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        svn(self.seed, "add", "sub")
+        svn(self.seed, "commit", "-m", "nested git")
+        with self.assertRaisesRegex(Error, "nested Git"):
+            self.project.sync()
+
+    def test_svn_special_symlink_is_rejected_on_all_platforms(self):
+        if os.name == "nt":
+            (self.seed / "sym.txt").write_bytes(b"link app.txt")
+            svn(self.seed, "add", "sym.txt")
+            svn(self.seed, "propset", "svn:special", "*", "sym.txt")
+        else:
+            os.symlink("app.txt", self.seed / "sym.txt")
+            svn(self.seed, "add", "sym.txt")
+        svn(self.seed, "commit", "-m", "add symlink")
+        with self.assertRaisesRegex(Error, "svn:special"):
+            self.project.initialize()
+
+    def test_status_and_scoped_diff_tolerate_unchecked_out_external_while_unscoped_rejects(self):
+        self.initialize()
+        svn_dir = self.project.config.svn_path
+        (svn_dir / "app.txt").write_bytes(b"main edit\n")
+        new_defs = f"{self.external_url} libs\n-r 2 {self.external_url} fixed\n{self.external_url} pending_ext\n"
+        svn(svn_dir, "propset", "--", "svn:externals", new_defs, ".")
+        # Status succeeds and reports the un-checked-out external.
+        status = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
+        self.assertIn("pending_ext", status["svn"])
+        # Scoped diff on main-tree file succeeds.
+        scoped = extract(self.project, "svn", paths=["app.txt"])
+        self.assertIn(b"+main edit", scoped)
+        # Unscoped diff or diff touching pending_ext must still refuse.
+        with self.assertRaisesRegex(Error, "External checkout is missing"):
+            extract(self.project, "svn")
+        with self.assertRaisesRegex(Error, "External checkout is missing"):
+            extract(self.project, "svn", paths=["pending_ext"])
+
+
+if __name__ == "__main__":
+    unittest.main()

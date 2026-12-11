@@ -49,4 +49,4 @@ python -m unittest discover -s tests -v
 
 ## 提交范围
 
-工具源码仓库与工具管理的内部 repo 分开。遵循 `.gitignore`，将业务工作副本、worktree、`.svnwt` 和用户 `svnwt.toml` 留在本地；示例配置使用示例地址。密钥、凭据及真实环境连接信息不写入源码、文档或提交内容。
+工具源码仓库与工具管理的内部 repo 分开。遵循 `.gitignore`，将业务工作副本、worktree、`.svnwt` 和用户 `svnwt.json` 留在本地；示例配置使用示例地址。密钥、凭据及真实环境连接信息不写入源码、文档或提交内容。

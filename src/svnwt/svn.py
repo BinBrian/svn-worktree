@@ -3,7 +3,7 @@ from pathlib import Path
 import shlex
 import xml.etree.ElementTree as ET
 
-from .config import contained
+from .config import contained, is_relative_to
 from .process import Error, svn
 
 
@@ -214,7 +214,7 @@ def local_changes(root, paths=()):
     nonempty = set()
     for path, status in entries:
         if status.get("item") == "added" and path.is_file():
-            nonempty.update(parent for parent in path.parents if parent.is_relative_to(root))
+            nonempty.update(parent for parent in path.parents if is_relative_to(parent, root))
     for path, status in entries:
         rel = path.relative_to(root).as_posix()
         if paths and not any(rel == name or rel.startswith(name + "/") for name in paths):

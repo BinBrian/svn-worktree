@@ -11,11 +11,32 @@ class Error(Exception):
         self.summary = summary
 
 
+def _system_encoding():
+    if hasattr(locale, "getencoding"):
+        return locale.getencoding()
+    if os.name == "nt":
+        try:
+            import ctypes
+            codepage = ctypes.windll.kernel32.GetACP()
+            if codepage:
+                return f"cp{codepage}"
+        except Exception:
+            pass
+    elif hasattr(locale, "nl_langinfo") and hasattr(locale, "CODESET"):
+        try:
+            encoding = locale.nl_langinfo(locale.CODESET)
+            if encoding:
+                return encoding
+        except (OSError, ValueError):
+            pass
+    return locale.getpreferredencoding(False)
+
+
 def write_progress(text):
     stream = sys.stderr
     stream.flush()
     if hasattr(stream, "buffer"):
-        stream.buffer.write(text.encode(stream.encoding or locale.getencoding(), errors=stream.errors or "replace"))
+        stream.buffer.write(text.encode(stream.encoding or _system_encoding(), errors=stream.errors or "replace"))
         stream.buffer.flush()
     else:
         stream.write(text)
@@ -26,7 +47,7 @@ def _decode_output(raw):
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
-        return raw.decode(locale.getencoding(), "replace")
+        return raw.decode(_system_encoding(), "replace")
 
 
 def run(args, cwd=None, data=None, ok=(0,), progress=False, label=None):
@@ -44,7 +65,7 @@ def run(args, cwd=None, data=None, ok=(0,), progress=False, label=None):
                 raise Error("Streaming commands cannot accept input data")
             with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env) as child:
                 tail = bytearray()
-                decoder = codecs.getincrementaldecoder(locale.getencoding())("replace")
+                decoder = codecs.getincrementaldecoder(_system_encoding())("replace")
                 try:
                     while chunk := child.stdout.read1(8192):
                         tail.extend(chunk)

@@ -1,7 +1,7 @@
 # svn-worktree
 
 [![CI](https://github.com/BinBrian/svn-worktree/actions/workflows/ci.yml/badge.svg)](https://github.com/BinBrian/svn-worktree/actions/workflows/ci.yml)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 基于 Git Worktree 的、配置驱动的 SVN 本地多线开发拓展工具，CLI 暂定名为 `svnwt`。
@@ -62,20 +62,23 @@
 
 ## 最小配置
 
-```toml
-[svn]
-url = "https://svn.example.com/project/trunk"
-path = "my-project"
+```json
+{
+  "svn": {
+    "url": "https://svn.example.com/project/trunk",
+    "path": "my-project"
+  }
+}
 ```
 
 - `svn.url`：远程 SVN 主仓库地址。
 - `svn.path`（必填）：项目根下的本地原生 SVN 工作副本路径（已存在则直接接管，缺失时由 `init` 检出），无默认目录预设；CLI 统一以 `svn` 指代该空间。
-- `[workspace] worktrees`（可选，默认 `"worktrees"`）：存放新建 worktree 的容器目录。
+- `workspace.worktrees`（可选，默认 `"worktrees"`）：存放新建 worktree 的容器目录。
 - `.svnwt/`：存放内部 Git 基线仓库、来源清单与运行状态，属于持久化数据，切勿当作缓存随意清理。
 
 ## MVP 使用
 
-依赖 Python 3.11+、Git CLI 和 SVN CLI，运行时零第三方 Python 依赖。
+依赖 Python 3.8+、Git CLI 和 SVN CLI，运行时零第三方 Python 依赖。
 
 在工具源码目录安装：
 
@@ -85,7 +88,7 @@ python -m pip install -e .
 
 ### 快速上手（5 步闭环）
 
-在项目根目录创建 `svnwt.toml` 后，按以下 5 步即可跑通一次完整开发与交付：
+在项目根目录创建 `svnwt.json` 后，按以下 5 步即可跑通一次完整开发与交付：
 
 ```sh
 # 1. 初始化内部基线并接管（或检出）原生 SVN 主工作副本
@@ -116,7 +119,7 @@ svn commit -m "feat: implement feature-a"
 
 ```text
 Project/
-├── svnwt.toml
+├── svnwt.json
 ├── <svn-path>/               原生 SVN 主工作副本（由 svn.path 指定），保留 externals
 ├── worktrees/
 │   ├── feature-a/            普通 Git 开发线

@@ -6,5 +6,5 @@ __pycache__/
 build/
 dist/
 /worktrees/
-/svnwt.toml
+/svnwt.json
 /svnwt.cmd

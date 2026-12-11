@@ -17,7 +17,7 @@ def parser():
         description="Config-driven local Git worktrees for SVN projects (text-only MVP)",
     )
     cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    cli.add_argument("--config", default="svnwt.toml", help="Path to svnwt.toml (default: svnwt.toml)")
+    cli.add_argument("--config", default="svnwt.json", help="Path to svnwt.json (default: svnwt.json)")
     commands = cli.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     commands.add_parser("init", help="Initialize baseline repo and attach or check out the native SVN workspace")

@@ -15,7 +15,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-from .config import contained
+from .config import contained, is_link
 from .files import init_git
 from .process import Error, git, svn
 from . import svn as svn_api
@@ -126,10 +126,10 @@ class Project:
     def __init__(self, config):
         self.config = config
         self.meta = config.root / ".svnwt"
-        if self.meta.is_symlink() or getattr(self.meta, "is_junction", lambda: False)():
+        if is_link(self.meta):
             raise Error("Management directory must not be a link")
         self.repo = self.meta / "repo"
-        if self.repo.is_symlink() or getattr(self.repo, "is_junction", lambda: False)():
+        if is_link(self.repo):
             raise Error("Internal repository must not be a link")
         self.state_file = self.meta / "state.json"
         self.locks_dir = self.meta / "locks"
