@@ -1,6 +1,6 @@
 # svn-worktree
 
-[![CI](https://github.com/BinBrian/svnwt/actions/workflows/ci.yml/badge.svg)](https://github.com/BinBrian/svnwt/actions/workflows/ci.yml)
+[![CI](https://github.com/BinBrian/svn-worktree/actions/workflows/ci.yml/badge.svg)](https://github.com/BinBrian/svn-worktree/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 

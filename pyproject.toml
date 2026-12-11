@@ -31,9 +31,9 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/BinBrian/svnwt"
-Repository = "https://github.com/BinBrian/svnwt"
-Issues = "https://github.com/BinBrian/svnwt/issues"
+Homepage = "https://github.com/BinBrian/svn-worktree"
+Repository = "https://github.com/BinBrian/svn-worktree"
+Issues = "https://github.com/BinBrian/svn-worktree/issues"
 
 [project.scripts]
 svnwt = "svnwt.cli:main"

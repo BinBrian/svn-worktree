@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.13"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Subversion (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y subversion
+
+      - name: Install Subversion (macOS)
+        if: runner.os == 'macOS'
+        run: brew install subversion
+
+      - name: Ensure Subversion is installed (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command svnadmin -ErrorAction SilentlyContinue)) {
+            choco install -y svn --no-progress
+          }
+          foreach ($dir in @(
+            (Join-Path $env:ProgramData 'chocolatey\bin'),
+            'C:\Program Files (x86)\Subversion\bin',
+            'C:\Program Files\Subversion\bin'
+          )) {
+            if (Test-Path $dir) {
+              Add-Content -Path $env:GITHUB_PATH -Value $dir
+            }
+          }
+
+      - name: Verify toolchain
+        run: |
+          python --version
+          git --version
+          svn --version --quiet
+          svnadmin --version --quiet
+
+      - name: Install package and check CLI
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          svnwt --version
+          svnwt --help
+
+      - name: Run tests (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            export LANG=C.UTF-8 LC_ALL=C.UTF-8
+          else
+            export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+          fi
+          python -m unittest discover -s tests -v
+
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python -m unittest discover -s tests -v

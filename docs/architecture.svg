@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 612" width="860" height="612" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">svn-worktree 架构图</title>
+  <desc id="arch-desc">远端 SVN 作为唯一权威版本源；左侧虚线框为对用户屏蔽的 .svnwt/ 内部基线与 worktree 管理区，向下派生 worktrees/ 多线开发空间；右侧为原生 SVN 主工作副本，直连远端 SVN，并与 worktrees/ 双向迁移差异。</desc>
+
+  <defs>
+    <style>
+      .font-sans {
+        font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      .font-mono {
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+      }
+      .title-lg { font-size: 20px; font-weight: 700; fill: #111827; }
+      .title-sm { font-size: 15px; font-weight: 600; fill: #1E3A8A; }
+      .subtitle { font-size: 14px; font-weight: 400; fill: #4B5563; }
+      .edge-label { font-size: 13.5px; font-weight: 500; fill: #374151; }
+      .tag-muted { font-size: 12px; font-weight: 500; fill: #64748B; }
+      .legend-text { font-size: 12.5px; font-weight: 400; fill: #475569; }
+    </style>
+
+    <filter id="card-shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+
+    <marker id="arrow-end" viewBox="0 0 12 12" refX="2" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M 0 1.8 L 10.2 6 L 0 10.2 L 2.2 6 z" fill="#6B7280"/>
+    </marker>
+    <marker id="arrow-start" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M 12 1.8 L 1.8 6 L 12 10.2 L 9.8 6 z" fill="#6B7280"/>
+    </marker>
+    <marker id="arrow-end-bold" viewBox="0 0 14 14" refX="2.5" refY="7" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M 0 2 L 12 7 L 0 12 L 2.6 7 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrow-start-bold" viewBox="0 0 14 14" refX="11.5" refY="7" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M 14 2 L 2 7 L 14 12 L 11.4 7 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect x="0" y="0" width="860" height="612" rx="16" fill="#FFFFFF"/>
+
+  <!-- ==================== Top Node: Remote SVN ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="265" y="28" width="330" height="82" rx="14" fill="#F1F3F6" stroke="#7D8590" stroke-width="1.8"/>
+    <text x="430" y="63" text-anchor="middle" class="font-sans title-lg">远端 SVN</text>
+    <text x="430" y="91" text-anchor="middle" class="font-sans subtitle">唯一权威版本源</text>
+  </g>
+
+  <!-- ==================== Top-Left Connector: Remote SVN -> .svnwt/ ==================== -->
+  <path d="M 355 110 V 150 H 208 V 181" fill="none" stroke="#6B7280" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow-end)"/>
+  <text x="281" y="139" text-anchor="middle" class="font-sans edge-label">update</text>
+
+  <!-- ==================== Right Direct Connector: Remote SVN <-> Native SVN WC ==================== -->
+  <path d="M 505 119 V 150 H 652 V 407" fill="none" stroke="#6B7280" stroke-width="2" stroke-linejoin="round" marker-start="url(#arrow-start)" marker-end="url(#arrow-end)"/>
+  <rect x="589" y="246" width="126" height="26" rx="6" fill="#FFFFFF"/>
+  <text x="652" y="264" text-anchor="middle" class="font-sans edge-label">update / commit</text>
+
+  <!-- ==================== Left Middle: Shielded .svnwt/ (Dashed) ==================== -->
+  <g>
+    <rect x="40" y="190" width="336" height="134" rx="14" fill="#F8FAFC" stroke="#64748B" stroke-width="1.8" stroke-dasharray="7 5"/>
+    <text x="208" y="211" text-anchor="middle" class="font-sans tag-muted">对用户屏蔽 · 工具内部维护</text>
+
+    <rect x="56" y="222" width="304" height="86" rx="11" fill="#F1F5F9" stroke="#94A3B8" stroke-width="1.5"/>
+    <text x="208" y="251" text-anchor="middle" class="font-mono" font-size="17" font-weight="700" fill="#1E293B">.svnwt/</text>
+    <text x="208" y="275" text-anchor="middle" class="font-sans" font-size="13.5" fill="#475569">SVN + Git 基线</text>
+    <text x="208" y="296" text-anchor="middle" class="font-sans" font-size="13.5" fill="#475569">worktree 管理</text>
+  </g>
+
+  <!-- ==================== Left Vertical Connector: .svnwt/ -> worktrees/ ==================== -->
+  <path d="M 208 324 V 361" fill="none" stroke="#6B7280" stroke-width="2" marker-end="url(#arrow-end)"/>
+  <text x="220" y="351" text-anchor="start" class="font-sans edge-label">create / update</text>
+
+  <!-- ==================== Bottom Left: User worktrees/ (Solid) ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="40" y="370" width="336" height="188" rx="14" fill="#F8FBFF" stroke="#93C5FD" stroke-width="1.6"/>
+    <text x="208" y="392" text-anchor="middle" class="font-sans" font-size="12.5" font-weight="600" fill="#3B82F6"><tspan class="font-mono">worktrees/</tspan> · 多线开发空间</text>
+
+    <rect x="56" y="404" width="304" height="40" rx="9" fill="#EFF6FF" stroke="#60A5FA" stroke-width="1.5"/>
+    <text x="208" y="430" text-anchor="middle" class="font-sans title-sm">worktree A</text>
+
+    <rect x="56" y="454" width="304" height="40" rx="9" fill="#EFF6FF" stroke="#60A5FA" stroke-width="1.5"/>
+    <text x="208" y="480" text-anchor="middle" class="font-sans title-sm">worktree B</text>
+
+    <rect x="56" y="504" width="304" height="40" rx="9" fill="#EFF6FF" stroke="#60A5FA" stroke-width="1.5"/>
+    <text x="208" y="530" text-anchor="middle" class="font-sans title-sm">worktree C</text>
+  </g>
+
+  <!-- ==================== Horizontal Bidirectional Arrow: Diff Exchange ==================== -->
+  <path d="M 387 464 H 473" fill="none" stroke="#64748B" stroke-width="2.6" marker-start="url(#arrow-start-bold)" marker-end="url(#arrow-end-bold)"/>
+  <text x="430" y="490" text-anchor="middle" class="font-sans edge-label">diff / merge</text>
+
+  <!-- ==================== Bottom Right: Native SVN Primary WC ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="484" y="416" width="336" height="96" rx="14" fill="#ECFDF5" stroke="#16A34A" stroke-width="2.2"/>
+    <text x="652" y="471" text-anchor="middle" class="font-sans title-lg">原生 SVN 主工作副本</text>
+  </g>
+
+  <!-- ==================== Bottom Legend ==================== -->
+  <g>
+    <rect x="190" y="576" width="22" height="13" rx="3" fill="#F8FAFC" stroke="#64748B" stroke-width="1.6" stroke-dasharray="4 2.5"/>
+    <text x="220" y="587" class="font-sans legend-text">虚线框：对用户屏蔽（工具内部维护）</text>
+
+    <rect x="492" y="576" width="22" height="13" rx="3" fill="#EFF6FF" stroke="#60A5FA" stroke-width="1.6"/>
+    <text x="522" y="587" class="font-sans legend-text">实线框：用户操作空间</text>
+  </g>
+</svg>
