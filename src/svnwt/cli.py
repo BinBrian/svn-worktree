@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import json
 import sys
 
+from . import __version__
 from .config import Config
 from .process import Error, git
 from .project import Project, phase
@@ -11,22 +12,38 @@ from . import svn as svn_api
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog="svnwt", description="Local worktrees for SVN projects (text-only MVP)")
-    cli.add_argument("--config", default="svnwt.toml")
-    commands = cli.add_subparsers(dest="command", required=True)
-    for name in ("init", "sync", "status", "doctor"):
-        commands.add_parser(name)
-    for name in ("create", "update", "remove"):
-        command = commands.add_parser(name)
-        command.add_argument("name")
-    for name in ("diff", "merge"):
-        command = commands.add_parser(name)
-        command.add_argument("source")
+    cli = argparse.ArgumentParser(
+        prog="svnwt",
+        description="Config-driven local Git worktrees for SVN projects (text-only MVP)",
+    )
+    cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    cli.add_argument("--config", default="svnwt.toml", help="Path to svnwt.toml (default: svnwt.toml)")
+    commands = cli.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    commands.add_parser("init", help="Initialize baseline repo and attach or check out the native SVN workspace")
+    commands.add_parser("sync", help="Update internal baseline from remote SVN without touching user workspaces")
+    commands.add_parser("status", help="Show current baseline and dirty status of svn and worktrees")
+    commands.add_parser("doctor", help="Run full repository, baseline manifest, and worktree integrity checks")
+
+    for name, help_text in (
+        ("create", "Create a new Git worktree from the current baseline"),
+        ("update", "Merge the latest baseline into a clean worktree"),
+        ("remove", "Remove a clean worktree directory while preserving its Git branch history"),
+    ):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("name", help="Target worktree name")
+
+    for name, help_text in (
+        ("diff", "Extract a text-only unified diff from svn or a worktree"),
+        ("merge", "Transfer text-only changes between svn and worktrees after preflight checks"),
+    ):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("source", help="Source workspace name ('svn' or a worktree name)")
         if name == "merge":
-            command.add_argument("target")
-            command.add_argument("--dry-run", action="store_true")
-        command.add_argument("--path", action="append", default=[])
-        command.add_argument("--base", help="Explicit Git diff base after changing local history")
+            command.add_argument("target", help="Target workspace name ('svn' or a worktree name)")
+            command.add_argument("--dry-run", action="store_true", help="Run preflight checks without writing files")
+        command.add_argument("--path", action="append", default=[], help="Filter by project-relative path (repeatable)")
+        command.add_argument("--base", help="Explicit Git diff base commit for a worktree")
     return cli
 
 

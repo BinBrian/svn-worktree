@@ -1,5 +1,9 @@
 # svn-worktree
 
+[![CI](https://github.com/BinBrian/svnwt/actions/workflows/ci.yml/badge.svg)](https://github.com/BinBrian/svnwt/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 基于 Git Worktree 的、配置驱动的 SVN 本地多线开发拓展工具，CLI 暂定名为 `svnwt`。
 
 保留 SVN 作为权威版本源，通过 Git Worktree 提供独立的本地开发空间，通过 Patch 按需交换差异。
@@ -26,6 +30,8 @@
 - 在 worktree 中充分利用 Git 的本地频繁提交与回档能力，最终通过差异交换将净改动汇总回主工作副本，保证交付到 SVN 的是一次干净的提交。
 
 ## 架构核心原则
+
+![svn-worktree 架构图](docs/architecture.svg)
 
 ### 1. 文件结构一致
 
@@ -77,17 +83,34 @@ path = "my-project"
 python -m pip install -e .
 ```
 
-在项目目录创建 `svnwt.toml` 后执行：
+### 快速上手（5 步闭环）
+
+在项目根目录创建 `svnwt.toml` 后，按以下 5 步即可跑通一次完整开发与交付：
 
 ```sh
+# 1. 初始化内部基线并接管（或检出）原生 SVN 主工作副本
 svnwt init
-svnwt doctor
+
+# 2. 创建独立开发线 worktree
 svnwt create feature-a
-svnwt create feature-b
-svnwt status
+
+# 3. 在 worktree 内按 Git 习惯自由开发、提交与回档（新增文件需先 git add）
+cd worktrees/feature-a
+# ... 编辑代码 ...
+git add -A && git commit -m "implement feature-a"
+cd ../..
+
+# 4. 预检并将净差异合入原生 SVN 主工作副本
+svnwt merge feature-a svn --dry-run
+svnwt merge feature-a svn
+
+# 5. 在原生 SVN 主工作副本复核差异并执行正式提交
+cd <svn-path>
+svn status && svn diff
+svn commit -m "feat: implement feature-a"
 ```
 
-`init` 接管 `svn.path` 指向且 URL 匹配的已有 SVN 工作副本时，原工作区文件保持原样，基线始终独立检出；重复执行 `init` 仅校验环境并复用现有基线。
+`init` 接管 `svn.path` 指向且 URL 匹配的已有 SVN 工作副本时，原工作区文件保持原样，基线始终独立检出；重复执行 `init` 仅校验环境并复用现有基线。日常可通过 `svnwt status` 查看总览，或通过 `svnwt doctor` 做全量完整性体检。
 
 目录结构如下：
 
@@ -173,7 +196,7 @@ svnwt diff feature-a --base <commit>
 - **路径与平台**：Windows 下涉及 `svn` 的路径与参数限 ASCII（worktree 间支持 UTF-8 中文路径）；当前仅在 Windows 临时 SVN 仓库完成验证，Linux/macOS、实际认证环境及复杂工作副本布局尚待验证。
 - **事务与规模**：多文件落盘跨越操作系统文件系统边界，中断后需按原生 SVN/Git 清理；预检仅复制受影响文件，SVN/Git 状态扫描与 `doctor` 全量对象校验耗时仍随仓库规模增长。
 
-环境配置说明：SVN 默认沿用现有客户端配置并以非交互方式运行；需指定独立配置目录时设置环境变量 `SVNWT_SVN_CONFIG_DIR`（Windows 沙箱本地测试可设为 `NUL`）。正式名称、开源协议与跨平台支持范围待后续敲定。
+环境配置说明：SVN 默认沿用现有客户端配置并以非交互方式运行；需指定独立配置目录时设置环境变量 `SVNWT_SVN_CONFIG_DIR`（Windows 沙箱本地测试可设为 `NUL`）。正式名称与跨平台支持范围待后续敲定。
 
 ## 开发验证
 
@@ -186,3 +209,7 @@ python -m unittest discover -s tests -v
 ```
 
 集成测试依赖 `svnadmin`，在临时目录独立创建两个 SVN 仓库及其工作副本，完全隔离于本地现有工作副本及远端业务仓库。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

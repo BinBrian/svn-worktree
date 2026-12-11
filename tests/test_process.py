@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import sys
 import unittest
@@ -6,8 +6,9 @@ from pathlib import Path
 import tempfile
 from unittest.mock import patch
 
+from svnwt import __version__
 from svnwt.process import Error, git, run
-from svnwt.cli import main
+from svnwt.cli import main, parser
 
 
 class ProcessOutputTests(unittest.TestCase):
@@ -79,6 +80,19 @@ sys.exit(0 if flag.exists() else 3)
                 git(Path(temporary), "rev-parse", "--verify", "nonexistent")
             self.assertIn("git rev-parse failed:", str(ctx.exception))
             self.assertNotIn("git -c failed", str(ctx.exception))
+
+    def test_cli_version_and_help_describe_all_commands(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            parser().parse_args(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), f"svnwt {__version__}")
+
+        help_text = parser().format_help()
+        for command in ("init", "sync", "status", "doctor", "create", "update", "remove", "diff", "merge"):
+            self.assertIn(command, help_text)
+        self.assertIn("Initialize baseline repo", help_text)
+        self.assertIn("Transfer text-only changes", help_text)
 
 
 if __name__ == "__main__":

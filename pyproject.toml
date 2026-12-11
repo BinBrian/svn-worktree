@@ -5,10 +5,35 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "svn-worktree"
 version = "0.1.0a1"
-description = "Local Git worktrees for SVN projects"
+description = "Config-driven local Git worktree extension for SVN repositories"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
+authors = [
+  { name = "brian" },
+]
+keywords = ["svn", "subversion", "git", "worktree", "cli", "vcs"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Version Control",
+  "Topic :: Software Development :: Version Control :: Git",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/BinBrian/svnwt"
+Repository = "https://github.com/BinBrian/svnwt"
+Issues = "https://github.com/BinBrian/svnwt/issues"
 
 [project.scripts]
 svnwt = "svnwt.cli:main"
