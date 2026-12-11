@@ -42,8 +42,10 @@ def execute(args):
         elif command == "merge" and not args.dry_run:
             if args.source == args.target:
                 raise Error("Source and target must differ")
+            project.workspace(args.source)
             project.workspace(args.target)
-            stack.enter_context(project.workspace_lock(args.target))
+            for workspace_name in sorted({args.source, args.target}):
+                stack.enter_context(project.workspace_lock(workspace_name))
         stack.enter_context(phase(f"Run {command}"))
         if command == "init":
             return {"baseline": project.initialize()}
@@ -59,7 +61,7 @@ def execute(args):
             state = project.state()
             return {
                 "baseline": state["baseline"],
-                "primary": sorted(svn_api.dirty_paths(project.config.primary)),
+                "svn": sorted(svn_api.dirty_paths(project.config.svn_path)),
                 "worktrees": {
                     name: {**entry, "status": git(project.workspace(name), "status", "--short").decode("utf-8", "replace")}
                     for name, entry in state["worktrees"].items()

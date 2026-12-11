@@ -54,7 +54,7 @@ def extract(project, name, paths=(), base=None):
     root = project.workspace(name)
     for path in paths:
         contained(root, path)
-    if name == "primary":
+    if name == "svn":
         if base:
             raise Error("--base only applies to Git worktrees")
         before, after = svn_api.local_changes(root, paths)
@@ -122,17 +122,21 @@ def make_patch(project, before, after, paths=()):
         )
 
 
-def target_dirty(root, is_primary):
-    if is_primary:
+def target_dirty(root, is_svn):
+    if is_svn:
         return svn_api.dirty_paths(root, no_ignore=True)
     status = git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored")
     return {record[3:].decode("utf-8").rstrip("/") for record in status.split(b"\0") if record}
 
 
+def _check_svn_url(project, root):
+    if unquote(svn_api.info(root)["url"].rstrip("/")) != unquote(project.config.url):
+        raise Error("SVN working copy URL differs from configuration")
+
+
 def _check_target(project, name, root):
-    if name == "primary":
-        if unquote(svn_api.info(root)["url"].rstrip("/")) != unquote(project.config.url):
-            raise Error("Primary URL differs from configuration")
+    if name == "svn":
+        _check_svn_url(project, root)
         return
     common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
     if common.resolve() != (project.repo / ".git").resolve():
@@ -149,14 +153,14 @@ def _svn_wc_root(root, path):
     return root
 
 
-def _chunk_paths(paths, max_items=100, max_chars=16000):
+def _chunk_entries(entries, max_items=100, max_chars=16000):
     batch, chars = [], 0
-    for path in paths:
+    for relative, path in entries:
         arg = str(path) + "@"
         if batch and (len(batch) >= max_items or chars + len(arg) > max_chars):
             yield batch
             batch, chars = [], 0
-        batch.append(arg)
+        batch.append((relative, arg))
         chars += len(arg) + 1
     if batch:
         yield batch
@@ -179,36 +183,40 @@ def apply(project, name, patch, dry_run=False):
         for line in lines
     ):
         raise Error("Binary, property, mode, rename and copy patches are unsupported")
-    paths = []
-    for record in git(project.meta, "apply", "--numstat", "-z", "-", data=patch).split(b"\0"):
-        if record:
-            _, _, relative = record.split(b"\t", 2)
-            name_in_patch = relative.decode("utf-8")
-            contained(root, name_in_patch)
-            paths.append(name_in_patch)
-    paths = sorted(set(paths))
-    for index, left in enumerate(paths):
-        prefix = left + "/"
-        if any(right.startswith(prefix) for right in paths[index + 1:]):
-            raise Error(f"File/directory type replacement in one patch is unsupported: {left}")
-    with phase(f"Read {len(paths)} affected target files"):
-        before = read_files(root, paths)
-    with phase("Check patch in isolated staging directory"), tempfile.TemporaryDirectory(dir=project.meta, prefix="check-") as temp:
+    with tempfile.TemporaryDirectory(dir=project.meta, prefix="check-") as temp:
         stage = Path(temp)
         init_git(stage)
-        write_tree(stage, before)
-        git(stage, "add", "--all", "--force", "--", ".")
-        git(stage, "commit", "--allow-empty", "-m", "target")
-        git(stage, "apply", "--check", "--whitespace=nowarn", "-", data=patch)
-        git(stage, "apply", "--whitespace=nowarn", "-", data=patch)
-        delta = changes(before, read_files(stage, paths))
-    if name == "primary":
+        paths = []
+        for record in git(stage, "apply", "--numstat", "-z", "-", data=patch).split(b"\0"):
+            if record:
+                _, _, relative = record.split(b"\t", 2)
+                name_in_patch = relative.decode("utf-8")
+                contained(root, name_in_patch)
+                paths.append(name_in_patch)
+        paths = sorted(set(paths))
+        path_set = set(paths)
+        for relative in paths:
+            parent = relative
+            while "/" in parent:
+                parent = parent.rsplit("/", 1)[0]
+                if parent in path_set:
+                    raise Error(f"File/directory type replacement in one patch is unsupported: {parent}")
+        with phase(f"Read {len(paths)} affected target files"):
+            before = read_files(root, paths)
+        with phase("Check patch in isolated staging directory"):
+            write_tree(stage, before)
+            git(stage, "add", "--all", "--force", "--", ".")
+            git(stage, "commit", "--allow-empty", "-m", "target")
+            git(stage, "apply", "--check", "--whitespace=nowarn", "-", data=patch)
+            git(stage, "apply", "--whitespace=nowarn", "-", data=patch)
+            delta = changes(before, read_files(stage, paths))
+    if name == "svn":
         check_svn_paths([root, *(root / relative for relative in delta)])
         dirty, versioned_dirty = svn_api.dirty_summary(root)
         if versioned_dirty:
             sample = ", ".join(sorted(versioned_dirty)[:5])
             raise Error(
-                f"Primary SVN working copy already has uncommitted changes ({sample}); commit or revert primary before merging"
+                f"SVN working copy already has uncommitted changes ({sample}); commit or revert it before merging"
             )
     else:
         dirty = target_dirty(root, False)
@@ -218,7 +226,7 @@ def apply(project, name, patch, dry_run=False):
             raise Error(f"Target has local changes at {relative}; entire operation refused")
         if old is None and path.exists():
             raise Error(f"Target path already exists: {relative}")
-        if name == "primary" and old is not None:
+        if name == "svn" and old is not None:
             if list(svn_api.xml(path.parent, "proplist", str(path) + "@").iter("property")):
                 raise Error(f"SVN file properties are unsupported: {relative}")
     if dry_run:
@@ -236,7 +244,7 @@ def apply(project, name, patch, dry_run=False):
             for relative, (old, new) in delta.items():
                 path = contained(root, relative)
                 if new is None:
-                    if name == "primary":
+                    if name == "svn":
                         deletes_by_wc.setdefault(_svn_wc_root(root, path), []).append((relative, path))
                     else:
                         written.append(relative)
@@ -244,18 +252,18 @@ def apply(project, name, patch, dry_run=False):
                 else:
                     written.append(relative)
                     atomic_write_bytes(path, new)
-                    if name == "primary" and old is None:
-                        adds_by_wc.setdefault(_svn_wc_root(root, path), []).append(path)
+                    if name == "svn" and old is None:
+                        adds_by_wc.setdefault(_svn_wc_root(root, path), []).append((relative, path))
             for wc, entries in deletes_by_wc.items():
-                written.extend(rel for rel, _ in entries)
-                for chunk in _chunk_paths([p for _, p in entries]):
-                    svn(wc, "delete", *chunk, progress=True)
-            for wc, wc_paths in adds_by_wc.items():
-                for chunk in _chunk_paths(wc_paths):
-                    svn(wc, "add", "--parents", "--no-ignore", *chunk, progress=True)
+                for chunk in _chunk_entries(entries):
+                    written.extend(rel for rel, _ in chunk)
+                    svn(wc, "delete", *(arg for _, arg in chunk), progress=True)
+            for wc, entries in adds_by_wc.items():
+                for chunk in _chunk_entries(entries):
+                    svn(wc, "add", "--parents", "--no-ignore", *(arg for _, arg in chunk), progress=True)
     except BaseException:
         if written:
-            hint = "svn status / svn revert" if name == "primary" else "git status / git restore"
+            hint = "svn status / svn revert (verify failed batch with svn status)" if name == "svn" else "git status / git restore"
             print(
                 f"[svnwt] apply interrupted after touching {len(written)} path(s): {', '.join(written)}; inspect and clean with {hint}",
                 file=sys.stderr, flush=True,

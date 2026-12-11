@@ -5,6 +5,6 @@ __pycache__/
 .svnwt/
 build/
 dist/
-/primary/
 /worktrees/
 /svnwt.toml
+/svnwt.cmd

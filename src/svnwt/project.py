@@ -27,7 +27,7 @@ _LOCK_CONTENTION_ERRNOS = {errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLO
 def atomic_write_bytes(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = stat.S_IMODE(path.stat().st_mode) if path.is_file() else None
-    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".svnwt-tmp")
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".svnwt-", suffix=".tmp")
     temporary = Path(temp_name)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -147,9 +147,9 @@ class Project:
     def workspace_lock(self, name, *, timeout=None):
         if not self.state_file.exists():
             raise Error("Project is not initialized; run svnwt init")
-        if name != "primary" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        if name != "svn" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
             raise Error(f"Unknown workspace: {name}")
-        lock_name = "primary.lock" if name == "primary" else f"wt-{name}.lock"
+        lock_name = "svn.lock" if name == "svn" else f"wt-{name}.lock"
         with _acquire_file_lock(self.locks_dir / lock_name, f"workspace '{name}'", timeout=timeout):
             yield
 
@@ -166,7 +166,7 @@ class Project:
                     raise
                 time.sleep(0.01)
         state = json.loads(raw)
-        expected = [self.config.url, str(self.config.primary), str(self.config.worktrees)]
+        expected = [self.config.url, str(self.config.svn_path), str(self.config.worktrees)]
         if state.get("schema") != 2 or state.get("config") != expected:
             raise Error("State version or configuration differs from initialized project")
         return state
@@ -201,17 +201,17 @@ class Project:
             return state["baseline"]
         if self.repo.exists():
             raise Error("Incomplete initialization: preserve .svnwt/repo for inspection")
-        primary = self.config.primary
-        if primary.exists():
-            if unquote(svn_api.info(primary)["url"].rstrip("/")) != unquote(self.config.url):
-                raise Error("Existing primary working copy URL differs from config")
-        state = {"schema": 2, "config": [self.config.url, str(primary), str(self.config.worktrees)], "worktrees": {}}
+        svn_dir = self.config.svn_path
+        if svn_dir.exists():
+            if unquote(svn_api.info(svn_dir)["url"].rstrip("/")) != unquote(self.config.url):
+                raise Error("Existing SVN working copy URL differs from config")
+        state = {"schema": 2, "config": [self.config.url, str(svn_dir), str(self.config.worktrees)], "worktrees": {}}
         with tempfile.TemporaryDirectory(dir=self.meta, prefix="init-") as temp:
             stage = Path(temp)
-            if not primary.exists():
-                svn(stage, "checkout", self.config.url, "primary", progress=True)
-                primary.parent.mkdir(parents=True, exist_ok=True)
-                (stage / "primary").rename(primary)
+            if not svn_dir.exists():
+                svn(stage, "checkout", self.config.url, "wc", progress=True)
+                svn_dir.parent.mkdir(parents=True, exist_ok=True)
+                (stage / "wc").rename(svn_dir)
         self.sync(state)
         return state["baseline"]
 
@@ -275,8 +275,8 @@ class Project:
         svn_api.assert_clean(self.repo, managed_git=True)
 
     def workspace(self, name):
-        if name == "primary":
-            return self.config.primary
+        if name == "svn":
+            return self.config.svn_path
         entry = self.state()["worktrees"].get(name)
         if not entry:
             raise Error(f"Unknown workspace: {name}")
@@ -284,7 +284,7 @@ class Project:
 
     def create(self, name):
         state = self.state()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name) or name in {"primary", "svn", "main"}:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name) or name in {"svn", "main"}:
             raise Error("Use a non-reserved workspace name containing letters, digits, _ or -")
         if name in state["worktrees"]:
             raise Error("Workspace already registered")
@@ -299,8 +299,8 @@ class Project:
 
     def remove(self, name):
         path = self.workspace(name)
-        if name == "primary":
-            raise Error("Cannot remove primary")
+        if name == "svn":
+            raise Error("Cannot remove the configured SVN working copy")
         state = self.state()
         self.assert_no_git_operation(path)
         try:
@@ -315,8 +315,8 @@ class Project:
 
     def update(self, name):
         path = self.workspace(name)
-        if name == "primary":
-            raise Error("Use native svn update for primary")
+        if name == "svn":
+            raise Error("Use native svn update for the configured SVN working copy")
         state = self.state()
         if git(path, "status", "--porcelain", "--untracked-files=all"):
             raise Error("Commit or preserve local changes before updating a worktree")
@@ -328,12 +328,19 @@ class Project:
             raise Error(f"Workspace history diverged from recorded base {base[:12]}; reconcile manually before updating") from exc
         ignored = [p.decode("utf-8") for p in git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z").split(b"\0") if p]
         if ignored:
-            incoming = {p.decode("utf-8") for p in git(path, "diff", "--name-only", "-z", "HEAD", state["baseline"]).split(b"\0") if p}
+            merge_base = git(path, "merge-base", "HEAD", state["baseline"]).decode().strip()
+            incoming_raw = git(
+                path, "diff", "--name-only", "--diff-filter=AMCR", "-z", merge_base, state["baseline"]
+            ).split(b"\0")
+            ignore_case = os.name == "nt" or git(path, "config", "--bool", "core.ignorecase", ok=(0, 1)).decode().strip() == "true"
+            norm = str.casefold if ignore_case else (lambda s: s)
+            incoming = {norm(p.decode("utf-8")) for p in incoming_raw if p}
             for item in ignored:
-                if any(item == inc or item.startswith(inc + "/") or inc.startswith(item + "/") for inc in incoming):
+                norm_item = norm(item)
+                if any(norm_item == inc or norm_item.startswith(inc + "/") or inc.startswith(norm_item + "/") for inc in incoming):
                     raise Error(f"Baseline update would overwrite local ignored file: {item}")
         try:
-            git(path, "merge", "--no-edit", "--progress", state["baseline"], progress=True)
+            git(path, "merge", "--no-edit", "--no-overwrite-ignore", "--progress", state["baseline"], progress=True)
         except Error as exc:
             merge_head = Path(git(path, "rev-parse", "--git-path", "MERGE_HEAD").decode().strip())
             if not merge_head.is_absolute():
@@ -358,6 +365,6 @@ class Project:
             common = Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
             if common.resolve() != (self.repo / ".git").resolve():
                 raise Error(f"Worktree belongs to another repository: {name}")
-        if unquote(svn_api.info(self.config.primary)["url"].rstrip("/")) != unquote(self.config.url):
-            raise Error("Primary URL differs from configuration")
+        if unquote(svn_api.info(self.config.svn_path)["url"].rstrip("/")) != unquote(self.config.url):
+            raise Error("SVN working copy URL differs from configuration")
         return {"ok": True, "worktrees": len(state["worktrees"])}

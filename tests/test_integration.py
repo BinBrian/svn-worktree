@@ -1,5 +1,7 @@
+import io
 import json
 import os
+from contextlib import redirect_stderr
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +12,7 @@ from unittest.mock import patch as mock_patch
 from svnwt.config import Config
 from svnwt.patch import apply, extract
 from svnwt.process import Error, git, run, svn
-from svnwt.project import Project
+from svnwt.project import Project, atomic_write_bytes
 from svnwt import svn as svn_api
 
 
@@ -57,7 +59,7 @@ class WorkflowTests(unittest.TestCase):
         self.project_root = self.root / "project"
         self.project_root.mkdir()
         self.config_path = self.project_root / "svnwt.toml"
-        self.config_path.write_text(f'[svn]\nurl = "{self.url}"\n', encoding="utf-8")
+        self.config_path.write_text(f'[svn]\nurl = "{self.url}"\npath = "checkout"\n', encoding="utf-8")
         self.project = Project(Config.load(self.config_path))
 
     def initialize(self):
@@ -65,13 +67,13 @@ class WorkflowTests(unittest.TestCase):
         self.project.create("a")
         return self.project.workspace("a")
 
-    def test_baseline_external_manifest_and_existing_primary_are_independent(self):
-        primary = self.project.config.primary
-        svn(self.root, "checkout", self.url, str(primary))
-        (primary / "app.txt").write_bytes(b"local work must survive\n")
+    def test_baseline_external_manifest_and_existing_svn_wc_are_independent(self):
+        svn_dir = self.project.config.svn_path
+        svn(self.root, "checkout", self.url, str(svn_dir))
+        (svn_dir / "app.txt").write_bytes(b"local work must survive\n")
         wt = self.initialize()
         self.assertEqual((wt / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
-        self.assertEqual((primary / "app.txt").read_bytes(), b"local work must survive\n")
+        self.assertEqual((svn_dir / "app.txt").read_bytes(), b"local work must survive\n")
         self.assertFalse((wt / "libs" / ".svn").exists())
         self.assertTrue((self.project.repo / ".svn").is_dir())
         self.assertTrue((self.project.repo / ".git").is_dir())
@@ -88,20 +90,20 @@ class WorkflowTests(unittest.TestCase):
 
     def test_svn_to_wt_includes_external_changes(self):
         wt = self.initialize()
-        primary = self.project.config.primary
-        (primary / "app.txt").write_bytes(b"primary edit\n")
-        (primary / "libs" / "lib.txt").write_bytes(b"external edit\n")
-        (primary / "untracked.txt").write_bytes(b"ignored untracked\n")
-        data = extract(self.project, "primary")
+        svn_dir = self.project.config.svn_path
+        (svn_dir / "app.txt").write_bytes(b"svn edit\n")
+        (svn_dir / "libs" / "lib.txt").write_bytes(b"external edit\n")
+        (svn_dir / "untracked.txt").write_bytes(b"ignored untracked\n")
+        data = extract(self.project, "svn")
         self.assertNotIn(b"untracked.txt", data)
         apply(self.project, "a", data)
-        self.assertEqual((wt / "app.txt").read_bytes(), b"primary edit\n")
+        self.assertEqual((wt / "app.txt").read_bytes(), b"svn edit\n")
         self.assertEqual((wt / "libs" / "lib.txt").read_bytes(), b"external edit\n")
         self.assertFalse((wt / "untracked.txt").exists())
 
     def test_wt_to_svn_add_delete_and_staged_changes(self):
         wt = self.initialize()
-        primary = self.project.config.primary
+        svn_dir = self.project.config.svn_path
         (wt / "app.txt").write_bytes(b"committed\n")
         (wt / "remove.txt").unlink()
         git(wt, "add", "--all")
@@ -116,20 +118,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("新文件".encode(), data)
         git(wt, "add", "libs/new-dir/新文件.txt")
         data = extract(self.project, "a")
-        before = snapshot(primary)
+        before = snapshot(svn_dir)
         if os.name == "nt":
             with self.assertRaisesRegex(Error, "ASCII SVN"):
-                apply(self.project, "primary", data, dry_run=True)
-            self.assertEqual(snapshot(primary), before)
+                apply(self.project, "svn", data, dry_run=True)
+            self.assertEqual(snapshot(svn_dir), before)
             git(wt, "rm", "--cached", "libs/new-dir/新文件.txt")
             (wt / "libs" / "new-dir" / "新文件.txt").rename(wt / "libs" / "new-dir" / "new-file.txt")
             git(wt, "add", "libs/new-dir/new-file.txt")
             data = extract(self.project, "a")
-        apply(self.project, "primary", data, dry_run=True)
-        self.assertEqual(snapshot(primary), before)
-        apply(self.project, "primary", data)
-        self.assertEqual((primary / "libs" / "lib.txt").read_bytes(), b"unstaged lib\n")
-        states = {path.relative_to(primary).as_posix(): status["item"] for path, status in svn_api.statuses(primary)}
+        apply(self.project, "svn", data, dry_run=True)
+        self.assertEqual(snapshot(svn_dir), before)
+        apply(self.project, "svn", data)
+        self.assertEqual((svn_dir / "libs" / "lib.txt").read_bytes(), b"unstaged lib\n")
+        states = {path.relative_to(svn_dir).as_posix(): status["item"] for path, status in svn_api.statuses(svn_dir)}
         self.assertEqual(states["remove.txt"], "deleted")
         added = "libs/new-dir/new-file.txt" if os.name == "nt" else "libs/new-dir/新文件.txt"
         self.assertEqual(states[added], "added")
@@ -161,12 +163,12 @@ class WorkflowTests(unittest.TestCase):
         git(wt, "add", "local.txt")
         git(wt, "commit", "-m", "local")
         local_commit = git(wt, "rev-parse", "HEAD").strip().decode()
-        primary = self.project.config.primary
-        before_primary = snapshot(primary)
+        svn_dir = self.project.config.svn_path
+        before_svn = snapshot(svn_dir)
         (self.seed / "app.txt").write_bytes(b"remote change\n")
         svn(self.seed, "commit", "-m", "remote update")
         self.project.sync()
-        self.assertEqual(snapshot(primary), before_primary)
+        self.assertEqual(snapshot(svn_dir), before_svn)
         self.assertEqual((wt / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
         self.assertEqual(self.project.state()["worktrees"]["a"]["base"], old_base)
         self.project.update("a")
@@ -244,10 +246,10 @@ class WorkflowTests(unittest.TestCase):
         swap_patch = extract(self.project, "a")
         with self.assertRaisesRegex(Error, "File/directory type replacement"):
             apply(self.project, "b", swap_patch)
-        primary = self.project.config.primary
-        svn(primary, "propset", "custom", "value", "app.txt")
+        svn_dir = self.project.config.svn_path
+        svn(svn_dir, "propset", "custom", "value", "app.txt")
         with self.assertRaises(Error):
-            extract(self.project, "primary")
+            extract(self.project, "svn")
         bad = b"diff --git a/.svn/evil b/.svn/evil\nnew file mode 100644\n--- /dev/null\n+++ b/.svn/evil\n@@ -0,0 +1 @@\n+bad\n"
         with self.assertRaises(Error):
             apply(self.project, "b", bad)
@@ -309,13 +311,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual((target / "中文.txt").read_bytes(), b"unicode path\n")
 
     def test_config_path_safety(self):
-        for value in ("../outside", ".SVN", ".git", ".svnwt", "primary/nested"):
+        missing_path = self.project_root / "missing_path.toml"
+        missing_path.write_text(f'[svn]\nurl = "{self.url}"\n')
+        with self.assertRaisesRegex(Error, "svn.path is required"):
+            Config.load(missing_path)
+        for value in ("../outside", ".SVN", ".git", ".svnwt", "checkout/nested"):
             config = self.project_root / "bad.toml"
-            config.write_text(f'[svn]\nurl = "{self.url}"\n[workspace]\nworktrees = "{value}"\n')
+            config.write_text(f'[svn]\nurl = "{self.url}"\npath = "checkout"\n[workspace]\nworktrees = "{value}"\n')
             with self.assertRaises(Error):
                 Config.load(config)
         bad_ws = self.project_root / "bad_ws.toml"
-        bad_ws.write_text(f'workspace = "not-a-table"\n[svn]\nurl = "{self.url}"\n')
+        bad_ws.write_text(f'workspace = "not-a-table"\n[svn]\nurl = "{self.url}"\npath = "checkout"\n')
         with self.assertRaises(Error):
             Config.load(bad_ws)
 
@@ -445,10 +451,10 @@ class WorkflowTests(unittest.TestCase):
 
     def test_patch_scope_local_svn_ignores_unrelated_property_changes(self):
         self.initialize()
-        primary = self.project.config.primary
-        (primary / "app.txt").write_bytes(b"selected local change\n")
-        svn(primary, "propset", "custom", "value", "remove.txt")
-        data = extract(self.project, "primary", paths=["app.txt"])
+        svn_dir = self.project.config.svn_path
+        (svn_dir / "app.txt").write_bytes(b"selected local change\n")
+        svn(svn_dir, "propset", "custom", "value", "remove.txt")
+        data = extract(self.project, "svn", paths=["app.txt"])
         self.assertIn(b"selected local change", data)
         self.assertNotIn(b"remove.txt", data)
 
@@ -521,15 +527,15 @@ class WorkflowTests(unittest.TestCase):
 
     def test_svn_rejects_special_symlink_nested_git_and_detects_prop_conflict(self):
         self.initialize()
-        primary = self.project.config.primary
+        svn_dir = self.project.config.svn_path
         # Property conflict must appear in dirty_paths for the file itself.
-        svn(primary, "propset", "k", "v1", "app.txt")
+        svn(svn_dir, "propset", "k", "v1", "app.txt")
         svn(self.seed, "propset", "k", "v2", "app.txt")
         svn(self.seed, "commit", "-m", "prop conflict")
-        svn(primary, "update", "--accept", "postpone")
-        self.assertIn("app.txt", svn_api.dirty_paths(primary))
+        svn(svn_dir, "update", "--accept", "postpone")
+        self.assertIn("app.txt", svn_api.dirty_paths(svn_dir))
         with self.assertRaisesRegex(Error, "unsupported"):
-            extract(self.project, "primary", paths=["app.txt"])
+            extract(self.project, "svn", paths=["app.txt"])
         # Nested .git committed to SVN must be rejected during sync.
         (self.seed / "sub" / ".git").mkdir(parents=True)
         (self.seed / "sub" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
@@ -561,13 +567,13 @@ class WorkflowTests(unittest.TestCase):
         (wt / "app.txt").write_bytes(b"cli edit\n")
         diff_out = run([sys.executable, "-m", "svnwt", "--config", self.config_path, "diff", "feat"])
         self.assertIn(b"+cli edit", diff_out)
-        dry = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "feat", "primary", "--dry-run"]))
+        dry = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "feat", "svn", "--dry-run"]))
         self.assertTrue(dry["dry_run"])
         self.assertEqual(dry["files"], ["app.txt"])
-        self.assertEqual((self.project.config.primary / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
-        merged = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "feat", "primary"]))
+        self.assertEqual((self.project.config.svn_path / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
+        merged = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "feat", "svn"]))
         self.assertFalse(merged["dry_run"])
-        self.assertEqual((self.project.config.primary / "app.txt").read_bytes(), b"cli edit\n")
+        self.assertEqual((self.project.config.svn_path / "app.txt").read_bytes(), b"cli edit\n")
         # Diverged base must report a clear message mentioning --base, not "git -c failed:".
         git(wt, "checkout", "--orphan", "unrelated")
         git(wt, "rm", "-rf", ".")
@@ -602,9 +608,9 @@ with project.lock():
             self.assertIn("a", status["worktrees"])
             diff_out = run([sys.executable, "-m", "svnwt", "--config", self.config_path, "diff", "a"])
             self.assertIn(b"+parallel edit", diff_out)
-            dry = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "primary", "--dry-run"]))
+            dry = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "svn", "--dry-run"]))
             self.assertEqual(dry["files"], ["app.txt"])
-            merged = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "primary"]))
+            merged = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "svn"]))
             self.assertEqual(merged["files"], ["app.txt"])
             # A competing project-lock writer times out cleanly without telling users to delete lock files.
             old_timeout = os.environ.get("SVNWT_LOCK_TIMEOUT")
@@ -648,7 +654,7 @@ with project.lock():
         state = self.project.state()
         self.assertEqual(set(state["worktrees"]), set(names))
 
-    def test_primary_merge_refuses_mixing_uncommitted_changes_and_batches_svn_calls(self):
+    def test_svn_merge_refuses_mixing_uncommitted_changes_and_batches_svn_calls(self):
         wt_a = self.initialize()
         self.project.create("b")
         wt_b = self.project.workspace("b")
@@ -660,19 +666,191 @@ with project.lock():
         git(wt_a, "add", "--all")
         # Agent B edits a completely disjoint file.
         (wt_b / "app.txt").write_bytes(b"from agent b\n")
-        # Unrelated untracked file in primary must not block Agent A's merge.
-        primary = self.project.config.primary
-        (primary / "scratch.log").write_bytes(b"local log\n")
+        # Unrelated untracked file in svn working copy must not block Agent A's merge.
+        svn_dir = self.project.config.svn_path
+        (svn_dir / "scratch.log").write_bytes(b"local log\n")
         with mock_patch("svnwt.patch.svn", wraps=svn) as calls:
-            apply(self.project, "primary", extract(self.project, "a"))
+            apply(self.project, "svn", extract(self.project, "a"))
         add_calls = [c for c in calls.call_args_list if "add" in c.args]
         del_calls = [c for c in calls.call_args_list if "delete" in c.args]
         self.assertEqual(len(add_calls), 1)
         self.assertEqual(len(del_calls), 1)
-        # Agent B must be refused while primary has uncommitted SVN changes from Agent A.
+        # Agent B must be refused while svn working copy has uncommitted SVN changes from Agent A.
         with self.assertRaisesRegex(Error, "already has uncommitted changes"):
-            apply(self.project, "primary", extract(self.project, "b"))
-        self.assertEqual((primary / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
+            apply(self.project, "svn", extract(self.project, "b"))
+        self.assertEqual((svn_dir / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
+
+    def test_update_refuses_case_only_ignored_collision_and_allows_wt_deleted_ignored(self):
+        (self.seed / ".gitignore").write_text("*.local\nremove.txt\n")
+        svn(self.seed, "add", ".gitignore")
+        svn(self.seed, "commit", "-m", "add gitignore")
+        wt = self.initialize()
+        self.project.create("b")
+        wt_b = self.project.workspace("b")
+        # WT deletes tracked remove.txt and recreates it locally (now ignored); remote only edits app.txt.
+        git(wt, "rm", "remove.txt")
+        git(wt, "commit", "-m", "delete remove.txt in wt")
+        (wt / "remove.txt").write_bytes(b"local ignored replacement\n")
+        (wt / "Cache.local").write_bytes(b"precious case-only cache\n")
+        (wt_b / "Cache.local").write_bytes(b"ff precious cache\n")
+        (self.seed / "app.txt").write_bytes(b"remote app update\n")
+        svn(self.seed, "commit", "-m", "edit app only")
+        self.project.sync()
+        # Must NOT false-positive on remove.txt deleted by WT itself.
+        self.project.update("a")
+        self.assertEqual((wt / "app.txt").read_bytes(), b"remote app update\n")
+        self.assertEqual((wt / "remove.txt").read_bytes(), b"local ignored replacement\n")
+        # Now remote adds lowercase cache.local: must refuse BOTH 3-way (wt a) and fast-forward (wt b).
+        (self.seed / "cache.local").write_bytes(b"remote overwrite\n")
+        svn(self.seed, "add", "cache.local")
+        svn(self.seed, "commit", "-m", "add lowercase cache.local")
+        self.project.sync()
+        if os.name == "nt":
+            with self.assertRaisesRegex(Error, "ignored file"):
+                self.project.update("a")
+            self.assertEqual((wt / "Cache.local").read_bytes(), b"precious case-only cache\n")
+            with self.assertRaisesRegex(Error, "ignored file"):
+                self.project.update("b")
+            self.assertEqual((wt_b / "Cache.local").read_bytes(), b"ff precious cache\n")
+
+    def test_chained_concurrent_merge_serializes_shared_workspace_and_allows_disjoint(self):
+        wt_a = self.initialize()
+        self.project.create("b")
+        self.project.create("c")
+        wt_b = self.project.workspace("b")
+        (wt_a / "app.txt").write_bytes(b"from a\n")
+        (wt_b / "remove.txt").write_bytes(b"from b\n")
+        holder_script = """
+import sys, time
+from svnwt.config import Config
+from svnwt.project import Project
+project = Project(Config.load(sys.argv[1]))
+with project.workspace_lock("a"):
+    print("LOCKED", flush=True)
+    time.sleep(30)
+"""
+        holder = subprocess.Popen(
+            [sys.executable, "-c", holder_script, str(self.config_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+            # Disjoint merge (b -> c) must NOT be blocked by lock on a.
+            res = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "b", "c"]))
+            self.assertEqual(res["files"], ["remove.txt"])
+            # Chained merge reading from a (a -> b) MUST wait on a's lock instead of reading partial writes.
+            old_timeout = os.environ.get("SVNWT_LOCK_TIMEOUT")
+            os.environ["SVNWT_LOCK_TIMEOUT"] = "0.2"
+            try:
+                with self.assertRaisesRegex(Error, "Timed out waiting for workspace 'a' lock"):
+                    run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "b"])
+            finally:
+                if old_timeout is None:
+                    os.environ.pop("SVNWT_LOCK_TIMEOUT", None)
+                else:
+                    os.environ["SVNWT_LOCK_TIMEOUT"] = old_timeout
+        finally:
+            holder.kill()
+            holder.wait()
+            if holder.stdout:
+                holder.stdout.close()
+            if holder.stderr:
+                holder.stderr.close()
+        res_ab = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "b"]))
+        self.assertEqual(res_ab["files"], ["app.txt"])
+
+    def test_switched_svn_allows_extract_to_wt_but_refuses_apply_to_svn(self):
+        wt = self.initialize()
+        other_branch = (self.root / "repository").as_uri() + "/other-branch"
+        svn(self.root, "copy", self.url, other_branch, "-m", "create other branch")
+        svn_dir = self.project.config.svn_path
+        svn(svn_dir, "switch", other_branch)
+        (svn_dir / "app.txt").write_bytes(b"other branch edit\n")
+        # Extracting a matching text diff from a switched SVN WC into a worktree is allowed.
+        data = extract(self.project, "svn")
+        res = apply(self.project, "a", data)
+        self.assertEqual(res["files"], ["app.txt"])
+        self.assertEqual((wt / "app.txt").read_bytes(), b"other branch edit\n")
+        # Writing back to a switched SVN WC still checks configured URL.
+        svn(svn_dir, "revert", "app.txt")
+        with self.assertRaisesRegex(Error, "SVN working copy URL differs"):
+            apply(self.project, "svn", extract(self.project, "a"))
+
+    def test_apply_inside_outer_git_repository_does_not_drop_new_files(self):
+        # Create an enclosing outer Git repository around the project directory.
+        git(self.root, "init", "--initial-branch=outer")
+        wt = self.initialize()
+        self.project.create("b")
+        (wt / "brand_new.txt").write_bytes(b"new inside outer git\n")
+        git(wt, "add", "brand_new.txt")
+        data = extract(self.project, "a")
+        res = apply(self.project, "b", data)
+        self.assertEqual(res["files"], ["brand_new.txt"])
+        self.assertEqual((self.project.workspace("b") / "brand_new.txt").read_bytes(), b"new inside outer git\n")
+
+    def test_svn_wc_delete_extract_and_apply(self):
+        wt = self.initialize()
+        svn_dir = self.project.config.svn_path
+        svn(svn_dir, "delete", "remove.txt")
+        data = extract(self.project, "svn")
+        self.assertIn(b"remove.txt", data)
+        res = apply(self.project, "a", data)
+        self.assertEqual(res["files"], ["remove.txt"])
+        self.assertFalse((wt / "remove.txt").exists())
+
+    def test_status_and_scoped_diff_tolerate_unchecked_out_external_while_unscoped_rejects(self):
+        self.initialize()
+        svn_dir = self.project.config.svn_path
+        (svn_dir / "app.txt").write_bytes(b"main edit\n")
+        new_defs = f"{self.external_url} libs\n-r 2 {self.external_url} fixed\n{self.external_url} pending_ext\n"
+        svn(svn_dir, "propset", "--", "svn:externals", new_defs, ".")
+        # Status succeeds and reports the un-checked-out external.
+        status = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
+        self.assertIn("pending_ext", status["svn"])
+        # Scoped diff on main-tree file succeeds.
+        scoped = extract(self.project, "svn", paths=["app.txt"])
+        self.assertIn(b"+main edit", scoped)
+        # Unscoped diff or diff touching pending_ext must still refuse.
+        with self.assertRaisesRegex(Error, "External checkout is missing"):
+            extract(self.project, "svn")
+        with self.assertRaisesRegex(Error, "External checkout is missing"):
+            extract(self.project, "svn", paths=["pending_ext"])
+
+    def test_external_name_containing_hash_and_comment_lines(self):
+        svn(self.seed, "update")
+        definitions = f"# comment line\n{self.external_url} deps#1\n"
+        svn(self.seed, "propset", "--", "svn:externals", definitions, ".")
+        svn(self.seed, "commit", "-m", "hash in external path")
+        wt = self.initialize()
+        self.assertEqual((wt / "deps#1" / "lib.txt").read_bytes(), b"lib v1\n")
+        status = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
+        self.assertEqual(status["svn"], [])
+
+    def test_atomic_write_long_filename_and_batch_delete_interruption_reporting(self):
+        # Filename near the OS path/component limit must succeed via short temp prefix.
+        name_len = min(240, max(40, 250 - len(str(self.root)) - 5)) if os.name == "nt" else 240
+        long_target = self.root / ("x" * name_len + ".txt")
+        atomic_write_bytes(long_target, b"long filename ok\n")
+        self.assertEqual(long_target.read_bytes(), b"long filename ok\n")
+        # Multi-batch svn delete failing on batch 1 must NOT report unattempted batch 2 paths.
+        (self.seed / "del1.txt").write_bytes(b"1\n")
+        (self.seed / "del2.txt").write_bytes(b"2\n")
+        svn(self.seed, "add", "del1.txt", "del2.txt")
+        svn(self.seed, "commit", "-m", "two files to delete")
+        wt = self.initialize()
+        (wt / "del1.txt").unlink()
+        (wt / "del2.txt").unlink()
+        data = extract(self.project, "a")
+        real_chunk = __import__("svnwt.patch", fromlist=["_chunk_entries"])._chunk_entries
+        buf = io.StringIO()
+        with mock_patch("svnwt.patch._chunk_entries", side_effect=lambda entries: real_chunk(entries, max_items=1)), \
+                mock_patch("svnwt.patch.svn", side_effect=Error("injected batch 1 failure")), \
+                redirect_stderr(buf):
+            with self.assertRaisesRegex(Error, "injected batch 1 failure"):
+                apply(self.project, "svn", data)
+        err_text = buf.getvalue()
+        self.assertIn("del1.txt", err_text)
+        self.assertNotIn("del2.txt", err_text)
 
 
 if __name__ == "__main__":

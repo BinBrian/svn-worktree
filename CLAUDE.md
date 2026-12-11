@@ -12,7 +12,7 @@
 - 版本控制能力优先复用 SVN/Git CLI。Python 负责配置、状态与编排，避免为同步或差异提取重新实现内容比较、完整目录搬运及逐文件启动 Git 读取历史。
 - External 在 worktree 中作为普通目录。来源清单由工具自动发现，只用于 SVN/Git 边界；worktree 的 Git 历史独立演进，不建立逐提交的 SVN Revision 对应关系。
 - Git 始终排除所有层级的 `.svn`，包括强制暂存时。SVN 状态检查只排除工具自有、未受 SVN 管理的根 `.git`，其余异常状态应明确报告。
-- `primary` 和各 worktree 是用户开发空间。基线同步只操作内部 repo，保留用户已有修改、暂存内容及正在进行的 Git 操作。
+- 配置的原生 SVN 工作副本（CLI 空间名 `svn`）和各 worktree 是用户开发空间。基线同步只操作内部 repo，保留用户已有修改、暂存内容及正在进行的 Git 操作。
 - 当前 MVP 直接按现有架构演进。用户未要求时，不新增旧目录或旧状态格式的兼容分支；必要的数据迁移作为独立操作执行和验证。
 
 ## 修改流程
@@ -45,7 +45,7 @@ $env:PYTHONPATH = Join-Path (Get-Location) 'src'
 python -m unittest discover -s tests -v
 ```
 
-集成测试使用临时 SVN 仓库和工作副本，需要 `svnadmin`；真实 `primary`、远端业务仓库及用户 worktree 不作为试验场。文档或低影响修改按风险验证，不机械重复全套测试。
+集成测试使用临时 SVN 仓库和工作副本，需要 `svnadmin`；真实本地 SVN 工作副本、远端业务仓库及用户 worktree 不作为试验场。文档或低影响修改按风险验证，不机械重复全套测试。
 
 ## 提交范围
 

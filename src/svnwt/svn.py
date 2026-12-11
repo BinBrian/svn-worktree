@@ -49,7 +49,10 @@ def _parse_externals(wc, root):
             parent = wc / parent
         for prop in target.findall("property"):
             for line in (prop.text or "").splitlines():
-                tokens = shlex.split(line, comments=True)
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                tokens = shlex.split(stripped, comments=False)
                 if not tokens:
                     continue
                 fixed, args, index = False, [], 0
@@ -83,13 +86,14 @@ def _parse_externals(wc, root):
     return definitions
 
 
-def _discover(root, no_ignore=False):
+def _discover(root, no_ignore=False, *, strict_externals=True):
     if not (root / ".svn").is_dir():
         raise Error(f"Not an SVN working copy root: {root}")
     pending = deque([root])
     seen = set()
     copies = []
     definitions = {}
+    missing_externals = []
     while pending:
         wc = pending.popleft()
         key = wc.resolve()
@@ -105,13 +109,16 @@ def _discover(root, no_ignore=False):
             definitions[ext_key] = meta
             if ext_path.is_file():
                 raise Error("File externals are unsupported; directory externals are supported")
-            if not (ext_path / ".svn").is_dir():
-                raise Error(f"External checkout is missing: {ext_path}")
-            pending.append(ext_path)
             for ancestor in (ext_path, *ext_path.parents):
                 if ancestor.resolve() == key:
                     break
                 ancestors.add(ancestor.resolve())
+            if not (ext_path / ".svn").is_dir():
+                if strict_externals:
+                    raise Error(f"External checkout is missing: {ext_path}")
+                missing_externals.append(ext_path)
+                continue
+            pending.append(ext_path)
         for entry in status.iter("entry"):
             state = entry.find("wc-status")
             if state is None:
@@ -126,7 +133,7 @@ def _discover(root, no_ignore=False):
             contained(root, path.relative_to(root))
             if path.resolve() not in ancestors:
                 raise Error(f"Unresolved external source: {path}")
-    return copies, definitions
+    return copies, definitions, missing_externals
 
 
 def _is_dirty(status):
@@ -153,8 +160,8 @@ def _iter_statuses(copies):
             yield path, status.attrib
 
 
-def statuses(root, no_ignore=False):
-    copies, _ = _discover(root, no_ignore)
+def statuses(root, no_ignore=False, *, strict_externals=False):
+    copies, _, _ = _discover(root, no_ignore, strict_externals=strict_externals)
     return list(_iter_statuses(copies))
 
 
@@ -172,12 +179,12 @@ def _assert_clean_copies(root, copies, managed_git=False):
 
 
 def assert_clean(root, managed_git=False):
-    copies, _ = _discover(root, no_ignore=True)
+    copies, _, _ = _discover(root, no_ignore=True, strict_externals=True)
     _assert_clean_copies(root, copies, managed_git)
 
 
 def manifest(root, managed_git=False):
-    copies, definitions = _discover(root, no_ignore=True)
+    copies, definitions, _ = _discover(root, no_ignore=True, strict_externals=True)
     result = []
     for wc, _ in copies:
         special = xml(wc, "propget", "svn:special", "--recursive", str(wc) + "@")
@@ -198,7 +205,12 @@ def manifest(root, managed_git=False):
 
 def local_changes(root, paths=()):
     before, after = {}, {}
-    entries = statuses(root)
+    copies, _, missing_externals = _discover(root, no_ignore=False, strict_externals=False)
+    for ext_path in missing_externals:
+        ext_rel = ext_path.relative_to(root).as_posix()
+        if not paths or any(ext_rel == name or ext_rel.startswith(name + "/") or name.startswith(ext_rel + "/") for name in paths):
+            raise Error(f"External checkout is missing: {ext_path}")
+    entries = list(_iter_statuses(copies))
     nonempty = set()
     for path, status in entries:
         if status.get("item") == "added" and path.is_file():
@@ -225,7 +237,7 @@ def local_changes(root, paths=()):
         if path.is_dir() or (item == "deleted" and _entry(xml(path.parent, "info", str(path) + "@"), f"info {path}").get("kind") == "dir"):
             raise Error("Directory additions/deletions must be transferred as explicit file changes; empty directories are unsupported")
         if item in {"modified", "deleted"}:
-            props = xml(path.parent, "proplist", str(path) + "@")
+            props = xml(path.parent, "proplist", "-r", "BASE", str(path) + "@")
             if list(props.iter("property")):
                 raise Error(f"SVN files with properties require a later compatibility layer: {rel}")
             before[rel] = svn(path.parent, "cat", "-r", "BASE", str(path) + "@")
@@ -236,7 +248,12 @@ def local_changes(root, paths=()):
 
 def dirty_summary(root):
     all_dirty, versioned_dirty = set(), set()
-    for path, status in statuses(root, no_ignore=True):
+    copies, _, missing_externals = _discover(root, no_ignore=True, strict_externals=False)
+    for ext_path in missing_externals:
+        rel = ext_path.relative_to(root).as_posix()
+        all_dirty.add(rel)
+        versioned_dirty.add(rel)
+    for path, status in _iter_statuses(copies):
         if not _is_dirty(status):
             continue
         rel = path.relative_to(root).as_posix()
@@ -253,8 +270,12 @@ def dirty_summary(root):
 
 
 def dirty_paths(root, no_ignore=False):
-    return {
+    copies, _, missing_externals = _discover(root, no_ignore=no_ignore, strict_externals=False)
+    result = {
         path.relative_to(root).as_posix()
-        for path, status in statuses(root, no_ignore=no_ignore)
+        for path, status in _iter_statuses(copies)
         if _is_dirty(status)
     }
+    for ext_path in missing_externals:
+        result.add(ext_path.relative_to(root).as_posix())
+    return result
