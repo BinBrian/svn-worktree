@@ -22,7 +22,14 @@ def write_progress(text):
         stream.flush()
 
 
-def run(args, cwd=None, data=None, ok=(0,), progress=False):
+def _decode_output(raw):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode(locale.getencoding(), "replace")
+
+
+def run(args, cwd=None, data=None, ok=(0,), progress=False, label=None):
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("GIT_"):
@@ -30,6 +37,7 @@ def run(args, cwd=None, data=None, ok=(0,), progress=False):
     env.pop("SVN_ASP_DOT_NET_HACK", None)
     env.update(GIT_TERMINAL_PROMPT="0")
     command = [str(arg) for arg in args]
+    name = label or " ".join(command[:2])
     try:
         if progress:
             if data is not None:
@@ -50,8 +58,8 @@ def run(args, cwd=None, data=None, ok=(0,), progress=False):
                     raise
                 if child.returncode not in ok:
                     raise Error(
-                        f"{args[0]} failed: {tail.decode(locale.getencoding(), 'replace').strip()}",
-                        summary=f"{args[0]} failed with exit code {child.returncode}; see command output above",
+                        f"{name} failed: {_decode_output(bytes(tail)).strip()}",
+                        summary=f"{name} failed with exit code {child.returncode}; see command output above",
                     )
                 return bytes(tail)
         result = subprocess.run(
@@ -61,18 +69,23 @@ def run(args, cwd=None, data=None, ok=(0,), progress=False):
     except OSError as exc:
         raise Error(str(exc)) from exc
     if result.returncode not in ok:
-        detail = (result.stderr or result.stdout).decode("utf-8", "replace").strip()
-        raise Error(f"{args[0]} {args[1]} failed: {detail}")
+        detail = _decode_output(result.stderr or result.stdout).strip()
+        raise Error(f"{name} failed: {detail}" if detail else f"{name} failed with exit code {result.returncode}")
     return result.stdout
 
 
 def git(cwd, *args, data=None, ok=(0,), progress=False):
+    label = f"git {args[0]}" if args else "git"
     return run([
         "git", "-c", "core.autocrlf=false", "-c", "core.quotePath=false",
-        "-c", "core.hooksPath=", "-c", "commit.gpgSign=false",
+        "-c", "core.hooksPath=", "-c", "core.longpaths=true",
+        "-c", "commit.gpgSign=false", "-c", "color.ui=false",
+        "-c", "color.diff=false", "-c", "color.status=false",
+        "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+        "-c", "merge.ff=true",
         "-c", "user.name=svnwt", "-c", "user.email=svnwt@localhost",
         *args,
-    ], cwd, data, ok, progress=progress)
+    ], cwd, data, ok, progress=progress, label=label)
 
 
 def svn(cwd, *args, progress=False):
@@ -81,7 +94,8 @@ def svn(cwd, *args, progress=False):
     prefix = ["svn", "--non-interactive"]
     if config:
         prefix += ["--config-dir", config]
-    return run([*prefix, *args], cwd, progress=progress)
+    label = f"svn {args[0]}" if args else "svn"
+    return run([*prefix, *args], cwd, progress=progress, label=label)
 
 
 def check_svn_paths(paths):

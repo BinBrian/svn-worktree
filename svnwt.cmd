@@ -1,9 +1,9 @@
 @echo off
 setlocal
 if defined SVNWT_PYTHON goto run
-set "SVNWT_PYTHON=%APPDATA%\uv\python\cpython-3.12.16-windows-x86_64-none\python.exe"
-if exist "%SVNWT_PYTHON%" goto run
 set "SVNWT_PYTHON=%APPDATA%\uv\python\cpython-3.12-windows-x86_64-none\python.exe"
+if exist "%SVNWT_PYTHON%" goto run
+set "SVNWT_PYTHON=%APPDATA%\uv\python\cpython-3.12.16-windows-x86_64-none\python.exe"
 if exist "%SVNWT_PYTHON%" goto run
 set "SVNWT_PYTHON=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
 if exist "%SVNWT_PYTHON%" goto run

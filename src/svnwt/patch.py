@@ -1,16 +1,12 @@
 from pathlib import Path
-import base64
-import json
+import sys
 import tempfile
-import uuid
-import os
-import stat
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 from .config import contained
 from .files import changes, clear_code, init_git, text_change, write_tree
 from .process import Error, check_svn_paths, git, svn
-from .project import phase, save
+from .project import atomic_write_bytes, phase
 from . import svn as svn_api
 
 
@@ -53,100 +49,56 @@ def filter_paths(files, paths):
     return {key: value for key, value in files.items() if any(key == path or key.startswith(path + "/") for path in paths)}
 
 
-def extract(project, name, scope="all", include_untracked=False, paths=(), base=None, revision=None, change=None):
+def extract(project, name, paths=(), base=None):
     paths = tuple(Path(path).as_posix() for path in paths)
-    for path in paths:
-        contained(project.config.root, path)
-    if name == "svn":
-        if base or scope != "all" or include_untracked:
-            raise Error("Git scope/base and untracked options do not apply to remote SVN")
-        if change is not None:
-            if change < 1 or revision:
-                raise Error("Use either a positive -c revision or -r FROM:TO")
-            start, end = change - 1, change
-        else:
-            try:
-                start, end = (int(value) for value in revision.split(":"))
-            except (AttributeError, TypeError, ValueError) as exc:
-                raise Error("Remote SVN requires -c N or -r FROM:TO") from exc
-            if min(start, end) < 1:
-                raise Error("Remote SVN range endpoints must be positive")
-        summary = svn_api.xml(project.config.root, "diff", "--summarize", "-r", f"{start}:{end}", project.config.url + "@" + str(max(start, end)))
-        selected = {}
-        prefix = unquote(project.config.url).rstrip("/")
-        for entry in summary.iter("path"):
-            url = unquote(entry.text)
-            if url != prefix and not url.startswith(prefix + "/"):
-                raise Error("SVN change lies outside configured source")
-            relative = url[len(prefix):].lstrip("/") or "."
-            if paths and not any(relative == path or relative.startswith(path + "/") or path.startswith(relative + "/") for path in paths):
-                continue
-            if entry.get("props") != "none" or entry.get("kind") == "dir":
-                raise Error("Remote property and directory changes are unsupported in this MVP")
-            contained(project.config.root, relative)
-            selected[relative] = entry.get("item")
-        before, after = {}, {}
-        with tempfile.TemporaryDirectory(dir=project.meta, prefix="remote-") as temp:
-            stage = Path(temp)
-            with phase(f"Export {len(selected)} changed SVN paths"):
-                for index, (relative, item) in enumerate(selected.items()):
-                    url = project.config.url.rstrip("/") + "/" + quote(relative, safe="/")
-                    for label, version, files, skip in (("before", start, before, "added"), ("after", end, after, "deleted")):
-                        if item == skip:
-                            continue
-                        destination = stage / f"{label}-{index}"
-                        svn(stage, "export", "-r", str(version), url + "@" + str(version), str(destination))
-                        files[relative] = destination.read_bytes()
-        return make_patch(project, before, after, paths)
-    if revision is not None or change is not None:
-        raise Error("-c and -r apply only to remote SVN")
     root = project.workspace(name)
     for path in paths:
         contained(root, path)
-    if name == "server":
-        if scope != "all" or base:
-            raise Error("--scope and --base only apply to Git worktrees")
-        before, after = svn_api.local_changes(root, include_untracked, paths)
-        return make_patch(project, before, after, paths)
-    else:
-        entry = project.state()["worktrees"][name]
-        reference = entry["base"]
+    if name == "primary":
         if base:
-            reference = git(root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
-        elif scope in {"all", "committed"}:
+            raise Error("--base only applies to Git worktrees")
+        before, after = svn_api.local_changes(root, paths)
+        return make_patch(project, before, after, paths)
+    entry = project.state()["worktrees"][name]
+    reference = entry["base"]
+    if base:
+        reference = git(root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
+    else:
+        try:
             git(root, "merge-base", "--is-ancestor", entry["base"], "HEAD")
-        compared = "HEAD" if scope == "uncommitted" else reference
-        endpoints = (compared, "HEAD") if scope == "committed" else (compared,)
-        selectors = [":(literal)" + path for path in paths]
-        raw = git(root, "diff", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--no-renames", *endpoints, "--", *selectors).split(b"\0")
-        records = []
-        for index in range(0, len(raw) - 1, 2):
-            fields = raw[index][1:].split()
-            if len(fields) != 5 or fields[4] == b"U":
-                raise Error("Unmerged Git paths are unsupported")
-            old_mode, new_mode, old_oid, new_oid, _ = fields
-            allowed_modes = {b"000000", b"100644", b"100755"}
-            if old_mode not in allowed_modes or new_mode not in allowed_modes or (
-                old_mode != b"000000" and new_mode != b"000000" and old_mode != new_mode
-            ) or (old_mode == b"000000" and new_mode not in {b"000000", b"100644"}):
-                raise Error("Git mode changes are unsupported")
-            relative = raw[index + 1].decode("utf-8")
-            contained(root, relative)
-            records.append((relative, old_mode, new_mode, old_oid.decode(), new_oid.decode()))
-        identifiers = [old for _, mode, _, old, _ in records if mode != b"000000"]
-        if scope == "committed":
-            identifiers += [new for _, _, mode, _, new in records if mode != b"000000"]
-        contents = blobs(root, identifiers)
-        working = read_files(root, [path for path, _, mode, _, _ in records if mode != b"000000"]) if scope != "committed" else {}
-        for relative, old_mode, new_mode, old_oid, new_oid in records:
-            old = contents[old_oid] if old_mode != b"000000" else None
-            new = (contents[new_oid] if scope == "committed" else working.get(relative)) if new_mode != b"000000" else None
-            text_change(old, new)
-        data = git(root, "diff", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", *endpoints, "--", *selectors)
-        if include_untracked and scope != "committed":
-            untracked = [p.decode("utf-8") for p in git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", *selectors).split(b"\0") if p]
-            data += make_patch(project, {}, read_files(root, untracked))
-        return data
+        except Error as exc:
+            raise Error(
+                f"Workspace history diverged from recorded base {entry['base'][:12]}; pass --base <commit> to choose a comparison point"
+            ) from exc
+    selectors = [":(literal)" + path for path in paths]
+    raw = git(
+        root, "diff", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--no-renames",
+        reference, "--", *selectors,
+    ).split(b"\0")
+    records = []
+    for index in range(0, len(raw) - 1, 2):
+        fields = raw[index][1:].split()
+        if len(fields) != 5 or fields[4] == b"U":
+            raise Error("Unmerged Git paths are unsupported")
+        old_mode, new_mode, old_oid, new_oid, _ = fields
+        allowed_modes = {b"000000", b"100644", b"100755"}
+        if old_mode not in allowed_modes or new_mode not in allowed_modes or (
+            old_mode != b"000000" and new_mode != b"000000" and old_mode != new_mode
+        ) or (old_mode == b"000000" and new_mode not in {b"000000", b"100644"}):
+            raise Error("Git mode changes are unsupported")
+        relative = raw[index + 1].decode("utf-8")
+        contained(root, relative)
+        records.append((relative, old_mode, new_mode, old_oid.decode()))
+    contents = blobs(root, [old for _, mode, _, old in records if mode != b"000000"])
+    working = read_files(root, [path for path, _, mode, _ in records if mode != b"000000"])
+    for relative, old_mode, new_mode, old_oid in records:
+        old = contents[old_oid] if old_mode != b"000000" else None
+        new = working.get(relative) if new_mode != b"000000" else None
+        text_change(old, new)
+    return git(
+        root, "diff", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+        "--src-prefix=a/", "--dst-prefix=b/", reference, "--", *selectors,
+    )
 
 
 def make_patch(project, before, after, paths=()):
@@ -164,35 +116,67 @@ def make_patch(project, before, after, paths=()):
         clear_code(stage)
         write_tree(stage, after)
         git(stage, "add", "--all", "--force", "--", ".")
-        return git(stage, "diff", "--cached", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", "HEAD", "--")
+        return git(
+            stage, "diff", "--cached", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--",
+        )
 
 
-def encode(content):
-    return None if content is None else base64.b64encode(content).decode("ascii")
-
-
-def decode(content):
-    return None if content is None else base64.b64decode(content, validate=True)
-
-
-def target_dirty(root, is_server):
-    if is_server:
-        return svn_api.dirty_paths(root)
+def target_dirty(root, is_primary):
+    if is_primary:
+        return svn_api.dirty_paths(root, no_ignore=True)
     status = git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored")
     return {record[3:].decode("utf-8").rstrip("/") for record in status.split(b"\0") if record}
 
 
+def _check_target(project, name, root):
+    if name == "primary":
+        if unquote(svn_api.info(root)["url"].rstrip("/")) != unquote(project.config.url):
+            raise Error("Primary URL differs from configuration")
+        return
+    common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
+    if common.resolve() != (project.repo / ".git").resolve():
+        raise Error(f"Worktree belongs to another repository: {name}")
+    project.assert_no_git_operation(root)
+
+
+def _svn_wc_root(root, path):
+    for candidate in path.parents:
+        if (candidate / ".svn").is_dir():
+            return candidate
+        if candidate == root:
+            break
+    return root
+
+
+def _chunk_paths(paths, max_items=100, max_chars=16000):
+    batch, chars = [], 0
+    for path in paths:
+        arg = str(path) + "@"
+        if batch and (len(batch) >= max_items or chars + len(arg) > max_chars):
+            yield batch
+            batch, chars = [], 0
+        batch.append(arg)
+        chars += len(arg) + 1
+    if batch:
+        yield batch
+
+
 def apply(project, name, patch, dry_run=False):
     root = project.workspace(name)
-    project.doctor(full=False)
+    _check_target(project, name, root)
     if not patch:
         return {"files": [], "dry_run": dry_run}
     if not patch.startswith(b"diff --git "):
-        raise Error("This MVP imports Git unified patches only")
+        raise Error("This MVP accepts Git unified patches only")
     blocked = (b"GIT binary patch", b"Binary files ", b"Property changes on:", b"old mode ", b"new mode ", b"rename from ", b"copy from ")
-    if any(line.startswith(blocked) for line in patch.splitlines()) or any(
+    lines = patch.splitlines()
+    if any(line.startswith(blocked) for line in lines) or any(
         line.startswith(b"new file mode ") and line != b"new file mode 100644"
-        for line in patch.splitlines()
+        for line in lines
+    ) or any(
+        line.startswith(b"deleted file mode ") and line not in {b"deleted file mode 100644", b"deleted file mode 100755"}
+        for line in lines
     ):
         raise Error("Binary, property, mode, rename and copy patches are unsupported")
     paths = []
@@ -203,6 +187,10 @@ def apply(project, name, patch, dry_run=False):
             contained(root, name_in_patch)
             paths.append(name_in_patch)
     paths = sorted(set(paths))
+    for index, left in enumerate(paths):
+        prefix = left + "/"
+        if any(right.startswith(prefix) for right in paths[index + 1:]):
+            raise Error(f"File/directory type replacement in one patch is unsupported: {left}")
     with phase(f"Read {len(paths)} affected target files"):
         before = read_files(root, paths)
     with phase("Check patch in isolated staging directory"), tempfile.TemporaryDirectory(dir=project.meta, prefix="check-") as temp:
@@ -214,99 +202,63 @@ def apply(project, name, patch, dry_run=False):
         git(stage, "apply", "--check", "--whitespace=nowarn", "-", data=patch)
         git(stage, "apply", "--whitespace=nowarn", "-", data=patch)
         delta = changes(before, read_files(stage, paths))
-    if name == "server":
+    if name == "primary":
         check_svn_paths([root, *(root / relative for relative in delta)])
-    dirty = target_dirty(root, name == "server")
+        dirty, versioned_dirty = svn_api.dirty_summary(root)
+        if versioned_dirty:
+            sample = ", ".join(sorted(versioned_dirty)[:5])
+            raise Error(
+                f"Primary SVN working copy already has uncommitted changes ({sample}); commit or revert primary before merging"
+            )
+    else:
+        dirty = target_dirty(root, False)
     for relative, (old, new) in delta.items():
         path = contained(root, relative)
         if any(relative == item or relative.startswith(item + "/") or item.startswith(relative + "/") for item in dirty):
             raise Error(f"Target has local changes at {relative}; entire operation refused")
         if old is None and path.exists():
             raise Error(f"Target path already exists: {relative}")
-        if name == "server" and old is not None:
+        if name == "primary" and old is not None:
             if list(svn_api.xml(path.parent, "proplist", str(path) + "@").iter("property")):
                 raise Error(f"SVN file properties are unsupported: {relative}")
     if dry_run:
         return {"files": list(delta), "dry_run": True}
-    revisions = {}
-    added_dirs = set()
-    for relative, (old, new) in delta.items():
+    for relative, (old, _) in delta.items():
         path = contained(root, relative)
-        if name == "server" and old is not None:
-            revisions[relative] = svn_api.info(path)
-        if new is not None:
-            for parent in path.parents:
-                if parent == root:
-                    break
-                if not parent.exists():
-                    added_dirs.add(parent.relative_to(root).as_posix())
-    journal = {
-        "workspace": name, "files": {p: [encode(a), encode(b)] for p, (a, b) in delta.items()},
-        "svn_revisions": revisions, "added_dirs": sorted(added_dirs, key=lambda p: -len(Path(p).parts)),
-        "modes": {p: stat.S_IMODE((root / p).stat().st_mode) for p, (old, _) in delta.items() if old is not None},
-    }
-    save(project.journal, journal)
+        current = path.read_bytes() if path.is_file() else None
+        if current != old:
+            raise Error(f"Target changed after preflight: {relative}")
+    written = []
     try:
-        for relative, (old, _) in delta.items():
-            path = contained(root, relative)
-            current = path.read_bytes() if path.is_file() else None
-            if current != old:
-                raise Error(f"Target changed after preflight: {relative}")
         with phase(f"Apply {len(delta)} changed files"):
+            deletes_by_wc = {}
+            adds_by_wc = {}
             for relative, (old, new) in delta.items():
                 path = contained(root, relative)
                 if new is None:
-                    if name == "server":
-                        svn(root, "delete", str(path) + "@", progress=True)
+                    if name == "primary":
+                        deletes_by_wc.setdefault(_svn_wc_root(root, path), []).append((relative, path))
                     else:
+                        written.append(relative)
                         path.unlink()
                 else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(new)
-                    if name == "server" and old is None:
-                        svn(root, "add", "--parents", "--no-ignore", str(path) + "@", progress=True)
-        log = project.meta / "logs" / (uuid.uuid4().hex + ".json")
-        save(log, {"workspace": name, "files": list(delta), "status": "applied"})
-        project.journal.unlink()
+                    written.append(relative)
+                    atomic_write_bytes(path, new)
+                    if name == "primary" and old is None:
+                        adds_by_wc.setdefault(_svn_wc_root(root, path), []).append(path)
+            for wc, entries in deletes_by_wc.items():
+                written.extend(rel for rel, _ in entries)
+                for chunk in _chunk_paths([p for _, p in entries]):
+                    svn(wc, "delete", *chunk, progress=True)
+            for wc, wc_paths in adds_by_wc.items():
+                for chunk in _chunk_paths(wc_paths):
+                    svn(wc, "add", "--parents", "--no-ignore", *chunk, progress=True)
     except BaseException:
-        # Preserve the journal; recover rechecks all contents before restoring.
+        if written:
+            hint = "svn status / svn revert" if name == "primary" else "git status / git restore"
+            print(
+                f"[svnwt] apply interrupted after touching {len(written)} path(s): {', '.join(written)}; inspect and clean with {hint}",
+                file=sys.stderr, flush=True,
+            )
         raise
     return {"files": list(delta), "dry_run": False}
-
-
-def recover(project):
-    if not project.journal.exists():
-        return {"recovered": False}
-    journal = json.loads(project.journal.read_text(encoding="utf-8"))
-    name = journal["workspace"]
-    root = project.workspace(name)
-    delta = {p: (decode(a), decode(b)) for p, (a, b) in journal["files"].items()}
-    for relative, (old, new) in delta.items():
-        path = contained(root, relative)
-        current = path.read_bytes() if path.is_file() else None
-        if current not in (old, new):
-            raise Error(f"Recovery refused: {relative} was edited after interruption")
-        if name == "server" and relative in journal["svn_revisions"]:
-            if svn_api.info(path) != journal["svn_revisions"][relative]:
-                raise Error(f"SVN source changed after interruption: {relative}")
-        if name == "server" and old is None and path.exists():
-            statuses = svn_api.xml(root, "status", str(path) + "@").findall(".//wc-status")
-            if not statuses or statuses[0].get("item") not in {"added", "unversioned"}:
-                raise Error(f"New path is now versioned; recovery refused: {relative}")
-    if name == "server":
-        for relative in sorted(delta, key=lambda p: -len(Path(p).parts)):
-            svn(root, "revert", "--depth", "empty", str(contained(root, relative)) + "@", progress=True)
-        for relative in journal["added_dirs"]:
-            svn(root, "revert", "--depth", "empty", str(contained(root, relative)) + "@", progress=True)
-    for relative, (old, _) in delta.items():
-        path = contained(root, relative)
-        if old is None:
-            if path.is_file():
-                path.unlink()
-        else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(old)
-            if relative in journal.get("modes", {}):
-                os.chmod(path, journal["modes"][relative])
-    project.journal.unlink()
-    return {"recovered": True, "files": list(delta)}

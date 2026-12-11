@@ -1,31 +1,7 @@
-from pathlib import Path
-import os
 import shutil
 
 from .config import contained
 from .process import Error, git
-
-
-def scan(root, allow_git=True):
-    result = {}
-    def failed(exc):
-        raise Error(f"Cannot read snapshot: {exc}") from exc
-    if not root.is_dir():
-        raise Error(f"Missing snapshot directory: {root}")
-    for parent, dirs, files in os.walk(root, followlinks=False, onerror=failed):
-        if ".git" in dirs or ".git" in files:
-            if not allow_git or Path(parent) != root:
-                raise Error("Nested or SVN-versioned Git metadata is unsupported")
-        dirs[:] = [name for name in dirs if name not in {".svn", ".git"}]
-        for name in [*dirs, *files]:
-            path = Path(parent) / name
-            rel = path.relative_to(root).as_posix()
-            if name in {".svn", ".git"}:
-                continue
-            contained(root, rel)
-            if path.is_file():
-                result[rel] = path.read_bytes()
-    return result
 
 
 def write_tree(root, files):

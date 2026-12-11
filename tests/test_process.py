@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 from unittest.mock import patch
 
-from svnwt.process import Error, run
+from svnwt.process import Error, git, run
 from svnwt.cli import main
 
 
@@ -72,6 +72,13 @@ sys.exit(0 if flag.exists() else 3)
             self.assertEqual(buffer.getvalue(), b"one\r\ntwo\r\n")
         finally:
             output.detach()
+
+    def test_git_error_reports_subcommand_not_config_flag(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(Error) as ctx:
+                git(Path(temporary), "rev-parse", "--verify", "nonexistent")
+            self.assertIn("git rev-parse failed:", str(ctx.exception))
+            self.assertNotIn("git -c failed", str(ctx.exception))
 
 
 if __name__ == "__main__":

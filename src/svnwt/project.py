@@ -1,28 +1,112 @@
 from contextlib import contextmanager
+import errno
 from pathlib import Path
 import json
 import re
+import stat
 import tempfile
 import os
 import sys
 import time
 from urllib.parse import unquote
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 from .config import contained
 from .files import init_git
 from .process import Error, git, svn
 from . import svn as svn_api
 
+DEFAULT_LOCK_TIMEOUT = 30.0
+_LOCK_CONTENTION_ERRNOS = {errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN), 36}
+
+
+def atomic_write_bytes(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(path.stat().st_mode) if path.is_file() else None
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".svnwt-tmp")
+    temporary = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name != "nt":
+            os.chmod(temporary, mode if mode is not None else 0o644)
+        for attempt in range(20):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt == 19:
+                    raise
+                time.sleep(0.01)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
 
 def save(path, value):
+    payload = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_bytes(path, payload)
+
+
+def _lock_timeout(timeout):
+    if timeout is not None:
+        return max(0.0, float(timeout))
+    raw = os.environ.get("SVNWT_LOCK_TIMEOUT")
+    if raw is None or not raw.strip():
+        return DEFAULT_LOCK_TIMEOUT
+    try:
+        return max(0.0, float(raw))
+    except ValueError as exc:
+        raise Error(f"Invalid SVNWT_LOCK_TIMEOUT: {raw}") from exc
+
+
+@contextmanager
+def _acquire_file_lock(path, label, timeout=None):
+    wait = _lock_timeout(timeout)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    with temporary.open("w", encoding="utf-8", newline="\n") as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    flags = os.O_CREAT | os.O_RDWR
+    fd = os.open(str(path), flags, 0o600)
+    locked = False
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if not isinstance(exc, (BlockingIOError, PermissionError)) and exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                    raise Error(f"Cannot lock {label}: {exc}") from exc
+                if time.monotonic() >= deadline:
+                    raise Error(
+                        f"Timed out waiting for {label} lock after {wait:.1f}s; another svnwt write operation is in progress"
+                    ) from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 @contextmanager
@@ -48,30 +132,40 @@ class Project:
         if self.repo.is_symlink() or getattr(self.repo, "is_junction", lambda: False)():
             raise Error("Internal repository must not be a link")
         self.state_file = self.meta / "state.json"
-        self.journal = self.meta / "pending.json"
+        self.locks_dir = self.meta / "locks"
 
     @contextmanager
-    def lock(self, recover=False):
-        self.meta.mkdir(exist_ok=True)
-        path = self.meta / "operation.lock"
-        try:
-            stream = path.open("x", encoding="utf-8")
-        except FileExistsError as exc:
-            raise Error("Project locked. If the previous process crashed, verify it has stopped before manually removing .svnwt/operation.lock") from exc
-        try:
-            with stream:
-                stream.write(str(os.getpid()))
-            if self.journal.exists() and not recover:
-                raise Error("Interrupted operation found; run svnwt recover first")
+    def lock(self, *, create_meta=False, timeout=None):
+        if create_meta:
+            self.meta.mkdir(exist_ok=True)
+        elif not self.state_file.exists():
+            raise Error("Project is not initialized; run svnwt init")
+        with _acquire_file_lock(self.locks_dir / "project.lock", "project", timeout=timeout):
             yield
-        finally:
-            path.unlink()
+
+    @contextmanager
+    def workspace_lock(self, name, *, timeout=None):
+        if not self.state_file.exists():
+            raise Error("Project is not initialized; run svnwt init")
+        if name != "primary" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+            raise Error(f"Unknown workspace: {name}")
+        lock_name = "primary.lock" if name == "primary" else f"wt-{name}.lock"
+        with _acquire_file_lock(self.locks_dir / lock_name, f"workspace '{name}'", timeout=timeout):
+            yield
 
     def state(self):
-        try:
-            state = json.loads(self.state_file.read_text(encoding="utf-8"))
-        except FileNotFoundError as exc:
-            raise Error("Project is not initialized; run svnwt init") from exc
+        raw = None
+        for attempt in range(10):
+            try:
+                raw = self.state_file.read_text(encoding="utf-8")
+                break
+            except FileNotFoundError as exc:
+                raise Error("Project is not initialized; run svnwt init") from exc
+            except PermissionError:
+                if os.name != "nt" or attempt == 9:
+                    raise
+                time.sleep(0.01)
+        state = json.loads(raw)
         expected = [self.config.url, str(self.config.primary), str(self.config.worktrees)]
         if state.get("schema") != 2 or state.get("config") != expected:
             raise Error("State version or configuration differs from initialized project")
@@ -79,6 +173,25 @@ class Project:
 
     def store(self, state):
         save(self.state_file, state)
+
+    def assert_no_git_operation(self, path):
+        for operation in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"):
+            pending = Path(git(path, "rev-parse", "--git-path", operation).decode().strip())
+            if not pending.is_absolute():
+                pending = path / pending
+            if pending.exists():
+                raise Error("Finish the existing Git operation before running this command")
+
+    def _assert_no_nested_git(self):
+        for parent, dirs, files in os.walk(self.repo, followlinks=False):
+            parent_path = Path(parent)
+            for name in (*dirs, *files):
+                if name.casefold() == ".git" and not (parent_path == self.repo and name == ".git"):
+                    raise Error("SVN symbolic links and nested Git repositories are unsupported")
+            dirs[:] = [
+                name for name in dirs
+                if name.casefold() != ".svn" and not (parent_path == self.repo and name == ".git")
+            ]
 
     def initialize(self):
         self.meta.mkdir(exist_ok=True)
@@ -104,15 +217,15 @@ class Project:
 
     def sync(self, state=None):
         state = self.state() if state is None else state
-        if state.get("baseline"):
+        existing = state.get("baseline")
+        if existing:
             self.check_repo(state)
-        with phase("Check SVN source revisions"):
+        with phase("Check SVN source revision"):
             remote = svn_api.xml(self.meta, "info", self.config.url).find("entry")
+            if remote is None:
+                raise Error("Unexpected SVN info output for configured URL")
             revision = remote.attrib["revision"]
-            if self.sources_unchanged(state, remote):
-                print("[svnwt] Sources unchanged; keeping existing baseline.", file=sys.stderr, flush=True)
-                return state["baseline"]
-        if state.get("baseline"):
+        if existing:
             identity = svn_api.info(self.repo)
             if unquote(identity["url"]) != unquote(remote.findtext("url")) or identity["repository_uuid"] != remote.findtext("repository/uuid"):
                 raise Error("Internal SVN checkout belongs to a different source")
@@ -126,14 +239,22 @@ class Project:
                 init_git(self.repo)
         with phase("Collect source manifest"):
             sources = svn_api.manifest(self.repo, managed_git=True)
+            self._assert_no_nested_git()
         with phase("Stage and commit Git baseline"):
-            git(self.repo, "add", "--all", "--force", "--", ".", ":(exclude,glob)**/.svn/**", ":(exclude,glob)**/.git/**")
-            for record in git(self.repo, "diff", "--cached", "--raw", "-z", "--no-renames").split(b"\0"):
-                if record.startswith(b":") and record[1:].split()[1] not in {b"000000", b"100644", b"100755"}:
+            git(self.repo, "add", "--all", "--force", "--", ".", ":(exclude,glob)**/.svn/**")
+            raw = git(self.repo, "diff", "--cached", "--raw", "-z", "--no-renames").split(b"\0")
+            for index in range(0, len(raw) - 1, 2):
+                fields = raw[index][1:].split()
+                if len(fields) < 2 or fields[1] not in {b"000000", b"100644", b"100755"}:
                     raise Error("SVN symbolic links and nested Git repositories are unsupported")
             for path in git(self.repo, "ls-files", "-z").split(b"\0"):
                 if path and any(part.casefold() in {".svn", ".git"} for part in Path(path.decode("utf-8")).parts):
                     raise Error("Version-control metadata must not be tracked by Git")
+            if existing:
+                previous = json.loads((self.meta / "baselines" / (existing + ".json")).read_text(encoding="utf-8"))
+                if not git(self.repo, "diff", "--cached", "--name-only") and sources == previous["sources"]:
+                    print("[svnwt] Sources unchanged; keeping existing baseline.", file=sys.stderr, flush=True)
+                    return existing
             git(self.repo, "commit", "--allow-empty", "-m", f"SVN baseline r{revision}")
         commit = git(self.repo, "rev-parse", "HEAD").decode().strip()
         save(self.meta / "baselines" / (commit + ".json"), {"git_commit": commit, "sources": sources})
@@ -144,6 +265,7 @@ class Project:
     def check_repo(self, state):
         if not (self.repo / ".svn").is_dir() or not (self.repo / ".git").is_dir():
             raise Error("Internal repo must contain both SVN and Git metadata")
+        self.assert_no_git_operation(self.repo)
         if git(self.repo, "symbolic-ref", "HEAD").decode().strip() != "refs/heads/main":
             raise Error("Internal repository must remain on main")
         if git(self.repo, "rev-parse", "HEAD").decode().strip() != state["baseline"]:
@@ -152,27 +274,8 @@ class Project:
             raise Error("Internal repository was modified; inspect .svnwt/repo before syncing")
         svn_api.assert_clean(self.repo, managed_git=True)
 
-    def sources_unchanged(self, state, remote):
-        commit = state.get("baseline")
-        if not commit:
-            return False
-        manifest = json.loads((self.meta / "baselines" / (commit + ".json")).read_text(encoding="utf-8"))
-        for source in manifest["sources"]:
-            if source["path"] == ".":
-                entry = remote
-            else:
-                fixed = source.get("external", {}).get("revision_fixed", False)
-                version = str(source["revision"])
-                args = ("-r", version, source["url"] + "@" + version) if fixed else (source["url"],)
-                entry = svn_api.xml(self.meta, "info", *args).find("entry")
-            if (entry.attrib["revision"] != str(source["revision"])
-                    or entry.findtext("repository/uuid") != source["repository_uuid"]
-                    or unquote(entry.findtext("url")) != unquote(source["url"])):
-                return False
-        return True
-
     def workspace(self, name):
-        if name == "server":
+        if name == "primary":
             return self.config.primary
         entry = self.state()["worktrees"].get(name)
         if not entry:
@@ -181,7 +284,7 @@ class Project:
 
     def create(self, name):
         state = self.state()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name) or name in {"server", "svn", "main"}:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name) or name in {"primary", "svn", "main"}:
             raise Error("Use a non-reserved workspace name containing letters, digits, _ or -")
         if name in state["worktrees"]:
             raise Error("Workspace already registered")
@@ -196,9 +299,14 @@ class Project:
 
     def remove(self, name):
         path = self.workspace(name)
-        if name == "server":
-            raise Error("Cannot remove server")
+        if name == "primary":
+            raise Error("Cannot remove primary")
         state = self.state()
+        self.assert_no_git_operation(path)
+        try:
+            git(path, "symbolic-ref", "--quiet", "HEAD")
+        except Error as exc:
+            raise Error("Workspace HEAD is detached; switch to or create a branch before removing so commits are preserved") from exc
         if git(path, "status", "--porcelain", "--untracked-files=all", "--ignored"):
             raise Error("Workspace has modified, untracked or ignored files; removal refused")
         git(self.repo, "worktree", "remove", str(path), progress=True)
@@ -207,19 +315,23 @@ class Project:
 
     def update(self, name):
         path = self.workspace(name)
-        if name == "server":
-            raise Error("Use native svn update for server")
+        if name == "primary":
+            raise Error("Use native svn update for primary")
         state = self.state()
         if git(path, "status", "--porcelain", "--untracked-files=all"):
-            raise Error("Commit or preserve local changes before updating a WT")
-        for operation in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
-            pending = Path(git(path, "rev-parse", "--git-path", operation).decode().strip())
-            if not pending.is_absolute():
-                pending = path / pending
-            if pending.exists():
-                raise Error("Finish the existing Git operation before updating this WT")
+            raise Error("Commit or preserve local changes before updating a worktree")
+        self.assert_no_git_operation(path)
         base = state["worktrees"][name]["base"]
-        git(path, "merge-base", "--is-ancestor", base, "HEAD")
+        try:
+            git(path, "merge-base", "--is-ancestor", base, "HEAD")
+        except Error as exc:
+            raise Error(f"Workspace history diverged from recorded base {base[:12]}; reconcile manually before updating") from exc
+        ignored = [p.decode("utf-8") for p in git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z").split(b"\0") if p]
+        if ignored:
+            incoming = {p.decode("utf-8") for p in git(path, "diff", "--name-only", "-z", "HEAD", state["baseline"]).split(b"\0") if p}
+            for item in ignored:
+                if any(item == inc or item.startswith(inc + "/") or inc.startswith(item + "/") for inc in incoming):
+                    raise Error(f"Baseline update would overwrite local ignored file: {item}")
         try:
             git(path, "merge", "--no-edit", "--progress", state["baseline"], progress=True)
         except Error as exc:
@@ -241,13 +353,11 @@ class Project:
             git(self.repo, "cat-file", "-e", commit + "^{commit}")
             if not (self.meta / "baselines" / (commit + ".json")).is_file():
                 raise Error(f"Missing baseline manifest: {commit}")
-        for name, entry in state["worktrees"].items():
+        for name in state["worktrees"]:
             path = self.workspace(name)
             common = Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
             if common.resolve() != (self.repo / ".git").resolve():
-                raise Error(f"WT belongs to another repository: {name}")
+                raise Error(f"Worktree belongs to another repository: {name}")
         if unquote(svn_api.info(self.config.primary)["url"].rstrip("/")) != unquote(self.config.url):
             raise Error("Primary URL differs from configuration")
-        if self.journal.exists():
-            raise Error("Pending recovery exists")
         return {"ok": True, "worktrees": len(state["worktrees"])}

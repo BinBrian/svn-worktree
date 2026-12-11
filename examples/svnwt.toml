@@ -2,5 +2,5 @@
 url = "https://svn.example.com/project/trunk"
 
 [workspace]
-primary = "server"
+primary = "primary"
 worktrees = "worktrees"
