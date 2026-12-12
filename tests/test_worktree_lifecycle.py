@@ -1,9 +1,12 @@
+import json
 import os
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch as mock_patch
 
 from svnwt.patch import apply, extract
-from svnwt.process import Error, git, svn
+from svnwt.process import Error, git, run, svn
 
 try:
     from tests.support import SvnwtTestCase, snapshot
@@ -157,6 +160,121 @@ class WorktreeLifecycleTests(SvnwtTestCase):
         self.project.sync()
         self.project.update("a")
         self.assertEqual((wt / "remove.txt").read_bytes(), b"remote diverging\n")
+
+    def test_update_conflict_preserves_state_and_auto_advances_effective_base_after_commit(self):
+        wt = self.initialize()
+        base1 = self.project.state()["baseline"]
+        # Both worktree and remote SVN edit app.txt conflictingly; remote also adds an unrelated file.
+        (wt / "app.txt").write_bytes(b"local version\nsecond\nthird\n")
+        git(wt, "add", "app.txt")
+        git(wt, "commit", "-m", "local app edit")
+        (self.seed / "app.txt").write_bytes(b"remote version\nsecond\nthird\n")
+        (self.seed / "upstream_only.txt").write_bytes(b"from upstream\n")
+        svn(self.seed, "add", "upstream_only.txt")
+        svn(self.seed, "commit", "-m", "conflicting remote edit")
+        base2 = self.project.sync()
+
+        # Conflict must keep Git's native merge state (MERGE_HEAD) rather than aborting.
+        with self.assertRaisesRegex(Error, "stopped with conflicts"):
+            self.project.update("a")
+        merge_head = Path(git(wt, "rev-parse", "--git-path", "MERGE_HEAD").decode().strip())
+        if not merge_head.is_absolute():
+            merge_head = wt / merge_head
+        self.assertTrue(merge_head.exists())
+        self.assertEqual(self.project.state()["worktrees"]["a"]["base"], base1)
+
+        # Manual `git merge --abort` restores the original effective base and clean diff.
+        git(wt, "merge", "--abort")
+        self.assertFalse(merge_head.exists())
+        self.assertEqual(self.project.effective_base("a"), base1)
+        self.assertIn(b"+local version", extract(self.project, "a"))
+
+        # Re-trigger conflict, resolve and commit.
+        with self.assertRaisesRegex(Error, "stopped with conflicts"):
+            self.project.update("a")
+        self.assertTrue(merge_head.exists())
+
+        # Even after resolving and staging, extract must refuse until git commit completes the merge.
+        (wt / "app.txt").write_bytes(b"resolved both\nsecond\nthird\n")
+        git(wt, "add", "app.txt")
+        with self.assertRaisesRegex(Error, "existing Git operation"):
+            extract(self.project, "a")
+
+        # Once committed, diff/status immediately recognize base2 without a second `svnwt update`.
+        git(wt, "commit", "--no-edit")
+        self.assertEqual(self.project.effective_base("a"), base2)
+        wt_index = Path(git(wt, "rev-parse", "--git-path", "index").decode().strip())
+        if not wt_index.is_absolute():
+            wt_index = wt / wt_index
+        state_bytes_before = self.project.state_file.read_bytes()
+        index_bytes_before = wt_index.read_bytes()
+        diff_data = extract(self.project, "a")
+        self.assertIn(b"+resolved both", diff_data)
+        self.assertNotIn(b"upstream_only.txt", diff_data)
+        # Read-only status/diff must not mutate state.json or Git index.
+        status_out = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
+        self.assertEqual(status_out["worktrees"]["a"]["base"], base2)
+        self.assertEqual(self.project.state_file.read_bytes(), state_bytes_before)
+        self.assertEqual(wt_index.read_bytes(), index_bytes_before)
+
+        # Advancing remote again to base3 without updating `a` still keeps effective_base at base2.
+        (self.seed / "later.txt").write_bytes(b"later upstream\n")
+        svn(self.seed, "add", "later.txt")
+        svn(self.seed, "commit", "-m", "third baseline")
+        base3 = self.project.sync()
+        self.assertEqual(self.project.effective_base("a"), base2)
+        self.assertNotIn(b"later.txt", extract(self.project, "a"))
+
+        # Multiple merge-bases must refuse automatic baseline detection and ask for --base.
+        real_git = git
+        def fake_multi_mb(cwd, *args, **kwargs):
+            if args[:2] == ("merge-base", "--all"):
+                return f"{base2}\n{base3}\n".encode()
+            return real_git(cwd, *args, **kwargs)
+        with mock_patch("svnwt.project.git", side_effect=fake_multi_mb):
+            with self.assertRaisesRegex(Error, "Multiple merge-bases"):
+                self.project.effective_base("a")
+
+        # Default update must NOT trigger remote sync when remote has newer uncommitted-to-baseline changes.
+        (self.seed / "sync_flag.txt").write_bytes(b"via --sync\n")
+        svn(self.seed, "add", "sync_flag.txt")
+        svn(self.seed, "commit", "-m", "fourth baseline")
+        self.project.update("a")
+        self.assertEqual(self.project.state()["baseline"], base3)
+        self.assertFalse((wt / "sync_flag.txt").exists())
+
+        # update(sync=True) fails fast on dirty worktree BEFORE syncing remote SVN.
+        (wt / "dirty.txt").write_bytes(b"uncommitted\n")
+        with self.assertRaisesRegex(Error, "Commit or preserve"):
+            self.project.update("a", sync=True)
+        self.assertEqual(self.project.state()["baseline"], base3)
+        (wt / "dirty.txt").unlink()
+
+        # update(sync=True) when sync fails must NOT execute git merge.
+        with mock_patch.object(self.project, "sync", side_effect=Error("injected sync failure")), \
+                mock_patch("svnwt.project.git", wraps=git) as git_calls:
+            with self.assertRaisesRegex(Error, "injected sync failure"):
+                self.project.update("a", sync=True)
+        self.assertFalse(any("merge" in call.args for call in git_calls.call_args_list))
+
+        # update(sync=True) with merge conflict preserves conflict state AND keeps the synced baseline.
+        (self.seed / "app.txt").write_bytes(b"remote fifth conflict\nsecond\nthird\n")
+        svn(self.seed, "commit", "-m", "fifth conflicting baseline")
+        with self.assertRaisesRegex(Error, "stopped with conflicts"):
+            self.project.update("a", sync=True)
+        self.assertTrue(merge_head.exists())
+        base4 = self.project.state()["baseline"]
+        self.assertNotEqual(base4, base3)
+        self.assertEqual(self.project.state()["worktrees"]["a"]["base"], base3)
+        git(wt, "merge", "--abort")
+        self.assertEqual(self.project.state()["baseline"], base4)
+
+        # Clean non-conflicting update(sync=True) syncs remote and merges in one step.
+        (self.seed / "app.txt").write_bytes(b"resolved both\nsecond\nthird\n")
+        svn(self.seed, "commit", "-m", "align app.txt for clean sync update")
+        self.project.update("a", sync=True)
+        self.assertEqual(self.project.state()["worktrees"]["a"]["base"], self.project.state()["baseline"])
+        self.assertEqual((wt / "sync_flag.txt").read_bytes(), b"via --sync\n")
 
 
 if __name__ == "__main__":

@@ -218,6 +218,41 @@ with project.workspace_lock("a"):
         self.assertIn("del1.txt", err_text)
         self.assertNotIn("del2.txt", err_text)
 
+    def test_cli_discovers_config_from_nested_worktree_and_svn_subdirs_and_supports_update_sync(self):
+        wt = self.initialize()
+        svn_dir = self.project.config.svn_path
+        (wt / "app.txt").write_bytes(b"nested cli edit\n")
+        git(wt, "add", "app.txt")
+        git(wt, "commit", "-m", "edit in wt")
+
+        # Running without --config inside a deep worktree subdir discovers parent svnwt.json.
+        deep_dir = wt / "libs" / "deep" / "nested"
+        deep_dir.mkdir(parents=True)
+        status = json.loads(run([sys.executable, "-m", "svnwt", "status"], cwd=deep_dir))
+        self.assertIn("a", status["worktrees"])
+
+        # Explicit missing --config inside a valid project must fail without falling back to discovery.
+        with self.assertRaisesRegex(Error, "Invalid config"):
+            run([sys.executable, "-m", "svnwt", "--config", "missing.json", "status"], cwd=deep_dir)
+
+        # Running without --config inside the native SVN working copy also discovers svnwt.json.
+        diff_out = run([sys.executable, "-m", "svnwt", "diff", "a"], cwd=svn_dir)
+        self.assertIn(b"+nested cli edit", diff_out)
+
+        # `svnwt update a --sync` from inside the worktree syncs remote SVN and updates `a` in one step.
+        (self.seed / "from_sync.txt").write_bytes(b"pulled via cli --sync\n")
+        svn(self.seed, "add", "from_sync.txt")
+        svn(self.seed, "commit", "-m", "remote for cli update --sync")
+        updated = json.loads(run([sys.executable, "-m", "svnwt", "update", "a", "--sync"], cwd=wt))
+        self.assertEqual(updated, {"workspace": "a", "operation": "update"})
+        self.assertEqual((wt / "from_sync.txt").read_bytes(), b"pulled via cli --sync\n")
+
+        # Outside any project directory, discovery reports a clear error.
+        isolated = self.root / "no-config-here"
+        isolated.mkdir()
+        with self.assertRaisesRegex(Error, "svnwt.json not found"):
+            run([sys.executable, "-m", "svnwt", "status"], cwd=isolated)
+
 
 if __name__ == "__main__":
     unittest.main()

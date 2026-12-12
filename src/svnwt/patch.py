@@ -59,17 +59,11 @@ def extract(project, name, paths=(), base=None):
             raise Error("--base only applies to Git worktrees")
         before, after = svn_api.local_changes(root, paths)
         return make_patch(project, before, after, paths)
-    entry = project.state()["worktrees"][name]
-    reference = entry["base"]
+    project.assert_no_git_operation(root)
     if base:
         reference = git(root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
     else:
-        try:
-            git(root, "merge-base", "--is-ancestor", entry["base"], "HEAD")
-        except Error as exc:
-            raise Error(
-                f"Workspace history diverged from recorded base {entry['base'][:12]}; pass --base <commit> to choose a comparison point"
-            ) from exc
+        reference = project.effective_base(name)
     selectors = [":(literal)" + path for path in paths]
     raw = git(
         root, "diff", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--no-renames",

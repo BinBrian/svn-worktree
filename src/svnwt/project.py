@@ -339,7 +339,41 @@ class Project:
         del state["worktrees"][name]
         self.store(state)
 
-    def update(self, name):
+    def effective_base(self, name, state=None):
+        state = self.state() if state is None else state
+        entry = state["worktrees"][name]
+        recorded = entry["base"]
+        root = self.workspace(name)
+        try:
+            git(root, "merge-base", "--is-ancestor", recorded, "HEAD")
+        except Error as exc:
+            raise Error(
+                f"Workspace history diverged from recorded base {recorded[:12]}; pass --base <commit> to choose a comparison point"
+            ) from exc
+        latest = state["baseline"]
+        if recorded == latest:
+            return recorded
+        candidates = [
+            line.strip()
+            for line in git(root, "merge-base", "--all", "HEAD", latest).decode().splitlines()
+            if line.strip()
+        ]
+        if len(candidates) > 1:
+            raise Error(
+                "Multiple merge-bases found between HEAD and baseline; pass --base <commit> to choose a comparison point"
+            )
+        if not candidates or candidates[0] == recorded:
+            return recorded
+        merged = candidates[0]
+        if not (self.meta / "baselines" / (merged + ".json")).is_file():
+            return recorded
+        try:
+            git(root, "merge-base", "--is-ancestor", recorded, merged)
+        except Error:
+            return recorded
+        return merged
+
+    def update(self, name, *, sync=False):
         path = self.workspace(name)
         if name == "svn":
             raise Error("Use native svn update for the configured SVN working copy")
@@ -352,6 +386,8 @@ class Project:
             git(path, "merge-base", "--is-ancestor", base, "HEAD")
         except Error as exc:
             raise Error(f"Workspace history diverged from recorded base {base[:12]}; reconcile manually before updating") from exc
+        if sync:
+            self.sync(state)
         ignored = [p.decode("utf-8") for p in git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z").split(b"\0") if p]
         if ignored:
             merge_base = git(path, "merge-base", "HEAD", state["baseline"]).decode().strip()
@@ -372,7 +408,10 @@ class Project:
             if not merge_head.is_absolute():
                 merge_head = path / merge_head
             if merge_head.exists():
-                git(path, "merge", "--abort", progress=True)
+                raise Error(
+                    f"Baseline merge stopped with conflicts in {path}; resolve conflicts and run 'git commit' "
+                    f"(or run 'git merge --abort' to cancel)"
+                ) from exc
             raise Error(f"Baseline merge failed; base was not advanced: {exc.summary or str(exc)}") from exc
         state["worktrees"][name]["base"] = state["baseline"]
         self.store(state)

@@ -95,6 +95,17 @@ sys.exit(0 if flag.exists() else 3)
             self.assertIn(command, help_text)
         self.assertIn("Initialize baseline repo", help_text)
         self.assertIn("Transfer text-only changes", help_text)
+        update_help = io.StringIO()
+        with redirect_stdout(update_help), self.assertRaises(SystemExit) as ctx:
+            parser().parse_args(["update", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("--sync", update_help.getvalue())
+
+        for argv in (["create"], ["update"], ["update", "--sync"], ["remove"], ["merge"], ["merge", "a"]):
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                parser().parse_args(argv)
+            self.assertNotEqual(ctx.exception.code, 0)
 
     def test_hide_dir_warns_to_stderr_on_failure_without_raising(self):
         if os.name != "nt":

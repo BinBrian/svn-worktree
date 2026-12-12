@@ -17,7 +17,11 @@ def parser():
         description="Config-driven local Git worktrees for SVN projects (text-only MVP)",
     )
     cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    cli.add_argument("--config", default="svnwt.json", help="Path to svnwt.json (default: svnwt.json)")
+    cli.add_argument(
+        "--config",
+        default=None,
+        help="Path to svnwt.json (default: search current and parent directories)",
+    )
     commands = cli.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     commands.add_parser("init", help="Initialize baseline repo and attach or check out the native SVN workspace")
@@ -32,6 +36,12 @@ def parser():
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("name", help="Target worktree name")
+        if name == "update":
+            command.add_argument(
+                "--sync",
+                action="store_true",
+                help="Sync internal baseline from remote SVN before updating the worktree",
+            )
 
     for name, help_text in (
         ("diff", "Extract a text-only unified diff from svn or a worktree"),
@@ -48,7 +58,8 @@ def parser():
 
 
 def execute(args):
-    project = Project(Config.load(args.config))
+    config_path = Config.discover() if args.config is None else args.config
+    project = Project(Config.load(config_path))
     command = args.command
     with ExitStack() as stack:
         if command in {"init", "sync", "create", "update", "remove", "doctor"}:
@@ -71,18 +82,30 @@ def execute(args):
             return {"baseline": project.sync()}
         if command == "doctor":
             return project.doctor()
-        if command in {"create", "update", "remove"}:
+        if command == "update":
+            project.update(args.name, sync=args.sync)
+            return {"workspace": args.name, "operation": command}
+        if command in {"create", "remove"}:
             getattr(project, command)(args.name)
             return {"workspace": args.name, "operation": command}
         if command == "status":
             state = project.state()
+            worktrees = {}
+            for name, entry in state["worktrees"].items():
+                wt_path = project.workspace(name)
+                try:
+                    base = project.effective_base(name, state)
+                except Error:
+                    base = entry["base"]
+                worktrees[name] = {
+                    **entry,
+                    "base": base,
+                    "status": git(wt_path, "status", "--short").decode("utf-8", "replace"),
+                }
             return {
                 "baseline": state["baseline"],
                 "svn": sorted(svn_api.dirty_paths(project.config.svn_path)),
-                "worktrees": {
-                    name: {**entry, "status": git(project.workspace(name), "status", "--short").decode("utf-8", "replace")}
-                    for name, entry in state["worktrees"].items()
-                },
+                "worktrees": worktrees,
             }
         if command == "merge":
             if args.source == args.target:

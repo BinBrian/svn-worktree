@@ -113,7 +113,7 @@ svn status && svn diff
 svn commit -m "feat: implement feature-a"
 ```
 
-`init` 接管 `svn.path` 指向且 URL 匹配的已有 SVN 工作副本时，原工作区文件保持原样，基线始终独立检出；重复执行 `init` 仅校验环境并复用现有基线。日常可通过 `svnwt status` 查看总览，或通过 `svnwt doctor` 做全量完整性体检。
+`init` 接管 `svn.path` 指向且 URL 匹配的已有 SVN 工作副本时，原工作区文件保持原样，基线始终独立检出；重复执行 `init` 仅校验环境并复用现有基线。未显式传入 `--config` 时，命令会自动从当前目录向上查找 `svnwt.json`，可直接在原生 SVN 目录或任意 worktree 子目录中执行（`--path` 始终以项目根目录为基准）。日常可通过 `svnwt status` 查看总览，或通过 `svnwt doctor` 做全量完整性体检。
 
 目录结构如下：
 
@@ -141,11 +141,12 @@ Project/
 svnwt sync
 svnwt status
 svnwt update feature-a
+svnwt update feature-a --sync
 svnwt remove feature-b
 ```
 
 - **单仓增量同步（`sync`）**：工具内部仅维护一份 `.svnwt/repo/`（SVN 与 Git 共用工作文件，Git 排除所有层级 `.svn`，SVN 检查仅放行根 `.git`）。`sync` 确认内部基线干净后原地执行 `svn update`，由 SVN 原生处理增量更新及浮动/固定 External（含 `-r`、`@REV` 及多级目录 External）；内容与来源清单均无变化时直接沿用原基线，发生变化则原地提交新快照并更新来源清单。
-- **安全引入基线（`update`）**：要求 worktree 工作区干净、无进行中的 Git 操作，且新基线与本地 `.gitignore` 忽略文件无路径冲突；通过 Git merge 引入新基线，合并失败时自动中止并保持原基线记录。
+- **安全引入基线（`update`）**：要求 worktree 工作区干净、无进行中的 Git 操作，且新基线与本地 `.gitignore` 忽略文件无路径冲突；可附加 `--sync` 先同步远端基线再合入。通过 Git merge 引入新基线，命中内容冲突时保留原生 Git 冲突现场，在对应 worktree 中解决并 `git commit`（或 `git merge --abort` 放弃）即可，后续 `status` / `diff` / `merge` 会自动识别已合入的最新合法基线。
 - **安全移除空间（`remove`）**：要求 worktree 无修改/未跟踪/忽略文件、处于具名分支（拒绝游离 `HEAD`）且无进行中的 Git 操作；移除目录后保留对应 Git 分支历史，新建 worktree 需使用新名称。
 - **显式体检（`doctor`）**：执行完整 `git fsck` 与全量仓库、基线清单及 worktree 完整性校验；普通命令仅执行必要轻量检查。
 
@@ -164,7 +165,7 @@ svnwt diff feature-a --base <commit>
 | 来源及选项 | 差异范围 |
 | --- | --- |
 | `svn` | 配置的原生 SVN 工作副本（含目录型 External）的受控修改、已 `svn add` 新增与已 `svn delete` 删除 |
-| worktree 默认 | 该 worktree 记录基线到当前工作文件的累计净差异（含暂存与未暂存；新文件先 `git add`） |
+| worktree 默认 | 该 worktree 当前有效基线（自动识别已合入的合法基线提交）到当前工作文件的累计净差异（含暂存与未暂存；新文件先 `git add`） |
 | worktree `--base <commit>` | 显式指定 Git 比较起点，适用于自行变基/重置历史后重选参照 |
 | `--path <relative-path>` | 按项目根目录相对路径过滤，可重复指定并在读取文件内容前生效 |
 

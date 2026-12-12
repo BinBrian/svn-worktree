@@ -68,6 +68,17 @@ class Config:
     worktrees: Path
 
     @classmethod
+    def discover(cls, start=None):
+        origin = _resolve_abs(Path.cwd() if start is None else start)
+        if origin.is_file():
+            origin = origin.parent
+        for directory in (origin, *origin.parents):
+            candidate = directory / "svnwt.json"
+            if candidate.is_file():
+                return candidate
+        raise Error(f"Config file svnwt.json not found in {origin} or any parent directory")
+
+    @classmethod
     def load(cls, path):
         path = _resolve_abs(path)
         try:
