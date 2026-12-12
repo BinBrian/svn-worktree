@@ -36,7 +36,9 @@ def write_progress(text):
     stream = sys.stderr
     stream.flush()
     if hasattr(stream, "buffer"):
-        stream.buffer.write(text.encode(stream.encoding or _system_encoding(), errors=stream.errors or "replace"))
+        encoding = stream.encoding or _system_encoding()
+        errors = "replace" if stream.errors in {None, "strict"} else stream.errors
+        stream.buffer.write(text.encode(encoding, errors=errors))
         stream.buffer.flush()
     else:
         stream.write(text)
@@ -50,13 +52,15 @@ def _decode_output(raw):
         return raw.decode(_system_encoding(), "replace")
 
 
-def run(args, cwd=None, data=None, ok=(0,), progress=False, label=None):
+def run(args, cwd=None, data=None, ok=(0,), progress=False, label=None, extra_env=None):
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("GIT_"):
             del env[key]
     env.pop("SVN_ASP_DOT_NET_HACK", None)
     env.update(GIT_TERMINAL_PROMPT="0")
+    if extra_env:
+        env.update(extra_env)
     command = [str(arg) for arg in args]
     name = label or " ".join(command[:2])
     try:
@@ -95,10 +99,12 @@ def run(args, cwd=None, data=None, ok=(0,), progress=False, label=None):
     return result.stdout
 
 
-def git(cwd, *args, data=None, ok=(0,), progress=False):
+def git(cwd, *args, data=None, ok=(0,), progress=False, no_optional_locks=False):
     label = f"git {args[0]}" if args else "git"
+    prefix = ["git", "--no-optional-locks"] if no_optional_locks else ["git"]
+    extra_env = {"GIT_OPTIONAL_LOCKS": "0"} if no_optional_locks else None
     return run([
-        "git", "-c", "core.autocrlf=false", "-c", "core.quotePath=false",
+        *prefix, "-c", "core.autocrlf=false", "-c", "core.quotePath=false",
         "-c", "core.hooksPath=", "-c", "core.longpaths=true",
         "-c", "commit.gpgSign=false", "-c", "color.ui=false",
         "-c", "color.diff=false", "-c", "color.status=false",
@@ -106,7 +112,7 @@ def git(cwd, *args, data=None, ok=(0,), progress=False):
         "-c", "merge.ff=true",
         "-c", "user.name=svnwt", "-c", "user.email=svnwt@localhost",
         *args,
-    ], cwd, data, ok, progress=progress, label=label)
+    ], cwd, data, ok, progress=progress, label=label, extra_env=extra_env)
 
 
 def svn(cwd, *args, progress=False):

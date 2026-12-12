@@ -5,7 +5,7 @@ import sys
 
 from . import __version__
 from .config import Config
-from .process import Error, git
+from .process import Error, git, write_progress
 from .project import Project, phase
 from . import patch
 from . import svn as svn_api
@@ -100,7 +100,7 @@ def execute(args):
                 worktrees[name] = {
                     **entry,
                     "base": base,
-                    "status": git(wt_path, "status", "--short").decode("utf-8", "replace"),
+                    "status": git(wt_path, "status", "--short", no_optional_locks=True).decode("utf-8", "replace"),
                 }
             return {
                 "baseline": state["baseline"],
@@ -125,11 +125,11 @@ def main(argv=None):
     try:
         result = execute(args)
         if result is not None:
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0
     except (Error, OSError, ValueError) as exc:
-        print(f"svnwt: {getattr(exc, 'summary', None) or str(exc)}", file=sys.stderr)
+        write_progress(f"svnwt: {getattr(exc, 'summary', None) or str(exc)}\n")
         return 1
     except KeyboardInterrupt:
-        print("svnwt: interrupted; check git status / svn status before retrying", file=sys.stderr)
+        write_progress("svnwt: interrupted; check git status / svn status before retrying\n")
         return 130

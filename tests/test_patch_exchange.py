@@ -200,6 +200,102 @@ class PatchExchangeTests(SvnwtTestCase):
         with self.assertRaisesRegex(Error, "SVN working copy URL differs"):
             apply(self.project, "svn", extract(self.project, "a"))
 
+    def test_apply_refuses_case_variant_ignored_and_type_replacement_on_case_insensitive_target(self):
+        wt_a = self.initialize()
+        self.project.create("b")
+        wt_b = self.project.workspace("b")
+        original = (wt_a / "app.txt").read_bytes()
+        (wt_a / "app.txt").unlink()
+        del_patch = extract(self.project, "a")
+
+        # Case-variant file/directory type replacement in one patch on case-insensitive target.
+        case_swap_patch = (
+            b"diff --git a/App.txt b/App.txt\nnew file mode 100644\n--- /dev/null\n+++ b/App.txt\n@@ -0,0 +1 @@\n+x\n"
+            b"diff --git a/app.txt/child.txt b/app.txt/child.txt\nnew file mode 100644\n--- /dev/null\n+++ b/app.txt/child.txt\n@@ -0,0 +1 @@\n+y\n"
+        )
+        case_dup_patch = (
+            b"diff --git a/Dup.txt b/Dup.txt\nnew file mode 100644\n--- /dev/null\n+++ b/Dup.txt\n@@ -0,0 +1 @@\n+x\n"
+            b"diff --git a/dup.txt b/dup.txt\nnew file mode 100644\n--- /dev/null\n+++ b/dup.txt\n@@ -0,0 +1 @@\n+y\n"
+        )
+        with mock_patch("svnwt.patch.is_case_insensitive", return_value=True):
+            with self.assertRaisesRegex(Error, "File/directory type replacement"):
+                apply(self.project, "b", case_swap_patch, dry_run=True)
+            with self.assertRaisesRegex(Error, "Case-colliding paths"):
+                apply(self.project, "b", case_dup_patch, dry_run=True)
+
+        if os.name == "nt":
+            git(wt_b, "rm", "app.txt")
+            (wt_b / ".gitignore").write_bytes(b"*.txt\n")
+            git(wt_b, "add", ".gitignore")
+            git(wt_b, "commit", "-m", "remove app.txt and ignore txt")
+            ignored_path = wt_b / "APP.TXT"
+            ignored_path.write_bytes(original)
+            if (wt_b / "app.txt").exists():
+                for dry in (True, False):
+                    with self.assertRaisesRegex(Error, "local changes"):
+                        apply(self.project, "b", del_patch, dry_run=dry)
+                self.assertTrue(ignored_path.is_file())
+                self.assertEqual(ignored_path.read_bytes(), original)
+
+    def test_svn_apply_and_extract_batch_proplist_and_info_per_owning_wc(self):
+        wt = self.initialize()
+        svn_dir = self.project.config.svn_path
+        # Modify two files in main WC and one in external WC: apply should run 1 proplist per owning WC.
+        (wt / "app.txt").write_bytes(b"mod app\n")
+        (wt / "remove.txt").unlink()
+        (wt / "libs" / "lib.txt").write_bytes(b"mod lib\n")
+        data = extract(self.project, "a")
+        with mock_patch("svnwt.patch.svn_api.xml", wraps=svn_api.xml) as xml_calls:
+            apply(self.project, "svn", data)
+        proplist_calls = [c for c in xml_calls.call_args_list if len(c.args) >= 2 and c.args[1] == "proplist"]
+        self.assertEqual(len(proplist_calls), 2)
+
+        # Now extract from SVN with 1 modified + 1 deleted in main WC and 1 modified in libs:
+        # 1 batched info for deleted main WC item, 2 batched proplist -r BASE (1 per owning WC).
+        svn(svn_dir, "revert", "-R", ".")
+        svn(svn_dir, "revert", "-R", "libs")
+        (svn_dir / "app.txt").write_bytes(b"svn mod 1\n")
+        svn(svn_dir, "delete", "remove.txt")
+        (svn_dir / "libs" / "lib.txt").write_bytes(b"svn lib mod\n")
+        with mock_patch("svnwt.svn.xml", wraps=svn_api.xml) as svn_xml_calls:
+            extracted = extract(self.project, "svn")
+        self.assertIn(b"+svn mod 1", extracted)
+        self.assertIn(b"+svn lib mod", extracted)
+        self.assertIn(b"deleted file mode", extracted)
+        info_calls = [c for c in svn_xml_calls.call_args_list if len(c.args) >= 2 and c.args[1] == "info"]
+        proplist_calls = [c for c in svn_xml_calls.call_args_list if len(c.args) >= 2 and c.args[1] == "proplist"]
+        self.assertEqual(len(info_calls), 1)
+        self.assertEqual(len(proplist_calls), 2)
+
+        # Batch proplist must still reject when one of the batched files has a BASE property.
+        svn(svn_dir, "revert", "-R", ".")
+        svn(svn_dir, "revert", "-R", "libs")
+        svn(self.seed, "propset", "custom", "v1", "app.txt")
+        svn(self.seed, "commit", "-m", "add base prop")
+        svn(svn_dir, "update")
+        (svn_dir / "app.txt").write_bytes(b"edit prop file\n")
+        (svn_dir / "remove.txt").write_bytes(b"edit plain file\n")
+        with self.assertRaisesRegex(Error, "app.txt"):
+            extract(self.project, "svn")
+        svn(svn_dir, "revert", "app.txt", "remove.txt")
+        git(wt, "checkout", "--", ".")
+        (wt / "app.txt").write_bytes(b"wt edit prop file\n")
+        (wt / "remove.txt").write_bytes(b"wt edit plain file\n")
+        with self.assertRaisesRegex(Error, "app.txt"):
+            apply(self.project, "svn", extract(self.project, "a"), dry_run=True)
+
+        # Batch svn info for deleted items must still reject a deleted directory removed from disk.
+        (self.seed / "old_dir").mkdir()
+        (self.seed / "old_dir" / "child.txt").write_bytes(b"c\n")
+        svn(self.seed, "add", "old_dir")
+        svn(self.seed, "commit", "-m", "add old_dir")
+        svn(svn_dir, "update")
+        svn(svn_dir, "delete", "old_dir")
+        if (svn_dir / "old_dir").exists():
+            (svn_dir / "old_dir").rmdir()
+        with self.assertRaisesRegex(Error, "Directory additions/deletions"):
+            extract(self.project, "svn")
+
 
 if __name__ == "__main__":
     unittest.main()

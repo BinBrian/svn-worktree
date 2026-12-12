@@ -104,11 +104,15 @@ class Config:
             if "://" not in url:
                 raise ValueError("svn.url must contain a valid repository URL")
             parsed = urlsplit(url)
-            if parsed.username or parsed.password:
-                raise ValueError("svn.url must not contain credentials")
+            if "@" in parsed.netloc or parsed.username or parsed.password:
+                raise ValueError("svn.url must not contain credentials or userinfo")
+            if any(ch.isspace() for ch in parsed.netloc):
+                raise ValueError("svn.url must not contain whitespace in host")
             if parsed.scheme not in {"file", "http", "https", "svn", "svn+ssh"}:
                 raise ValueError("Unsupported SVN URL scheme")
             if parsed.scheme == "file":
+                if ":" in parsed.netloc:
+                    raise ValueError("svn.url file:// host must not contain a port")
                 if not parsed.path or parsed.path == "/":
                     raise ValueError("svn.url must contain a valid repository path")
             else:

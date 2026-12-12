@@ -1,3 +1,4 @@
+import os
 import shutil
 
 from .config import contained
@@ -56,5 +57,49 @@ def clear_code(root):
             shutil.rmtree(path)
         else:
             path.unlink()
+
+
+def is_case_insensitive(root, *, is_svn=False):
+    if os.name == "nt":
+        return True
+    if is_svn:
+        try:
+            return os.path.samefile(root / ".svn", root / ".SVN")
+        except OSError:
+            return False
+    return git(
+        root, "config", "--bool", "core.ignorecase", ok=(0, 1), no_optional_locks=True
+    ).decode().strip() == "true"
+
+
+def find_path_conflict(candidates, existing, *, ignore_case=False):
+    norm = str.casefold if ignore_case else (lambda value: value)
+    exact = set()
+    ancestors = set()
+    for raw in existing:
+        item = norm(raw.rstrip("/"))
+        if not item:
+            continue
+        exact.add(item)
+        parent = item
+        while "/" in parent:
+            parent = parent.rsplit("/", 1)[0]
+            if parent in ancestors:
+                break
+            ancestors.add(parent)
+    if not exact:
+        return None
+    for raw in candidates:
+        item = norm(raw.rstrip("/"))
+        if not item:
+            continue
+        if item in exact or item in ancestors:
+            return raw
+        parent = item
+        while "/" in parent:
+            parent = parent.rsplit("/", 1)[0]
+            if parent in exact:
+                return raw
+    return None
 
 

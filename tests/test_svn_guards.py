@@ -2,6 +2,8 @@ import json
 import os
 import sys
 import unittest
+from unittest.mock import patch as mock_patch
+import xml.etree.ElementTree as ET
 
 from svnwt.patch import apply, extract
 from svnwt.process import Error, git, run, svn
@@ -99,6 +101,57 @@ class SvnGuardTests(SvnwtTestCase):
             extract(self.project, "svn")
         with self.assertRaisesRegex(Error, "External checkout is missing"):
             extract(self.project, "svn", paths=["pending_ext"])
+
+    def test_svn_local_changes_rejects_move_source_and_wc_locked_before_path_filter(self):
+        self.initialize()
+        svn_dir = self.project.config.svn_path
+        # svn move must be rejected even when scoped only to the move source or destination.
+        svn(svn_dir, "move", "app.txt", "renamed.txt")
+        (svn_dir / "remove.txt").write_bytes(b"unrelated edit\n")
+        with self.assertRaisesRegex(Error, "unsupported"):
+            extract(self.project, "svn", paths=["app.txt"])
+        with self.assertRaisesRegex(Error, "unsupported"):
+            extract(self.project, "svn", paths=["renamed.txt"])
+        with self.assertRaisesRegex(Error, "unsupported"):
+            extract(self.project, "svn")
+        # Unrelated path remains extractable.
+        unrelated = extract(self.project, "svn", paths=["remove.txt"])
+        self.assertIn(b"+unrelated edit", unrelated)
+        svn(svn_dir, "revert", "-R", ".")
+        if (svn_dir / "renamed.txt").exists():
+            (svn_dir / "renamed.txt").unlink()
+
+        # wc-locked="true" on root WC must refuse even when scoped to a child file.
+        (svn_dir / "app.txt").write_bytes(b"edit under lock\n")
+        real_xml = svn_api.xml
+        def locked_root_xml(wc, *args):
+            doc = real_xml(wc, *args)
+            if args and args[0] == "status" and wc.resolve() == svn_dir.resolve():
+                target = doc.find("target")
+                entry = ET.SubElement(target, "entry", {"path": str(svn_dir)})
+                ET.SubElement(entry, "wc-status", {"item": "normal", "props": "none", "wc-locked": "true"})
+            return doc
+        with mock_patch("svnwt.svn.xml", side_effect=locked_root_xml):
+            with self.assertRaisesRegex(Error, "locked"):
+                extract(self.project, "svn", paths=["app.txt"])
+            with self.assertRaisesRegex(Error, "locked"):
+                extract(self.project, "svn")
+
+        # wc-locked="true" on external WC refuses unscoped and external-scoped, allows unrelated main file.
+        def locked_ext_xml(wc, *args):
+            doc = real_xml(wc, *args)
+            if args and args[0] == "status" and wc.resolve() == (svn_dir / "libs").resolve():
+                target = doc.find("target")
+                entry = ET.SubElement(target, "entry", {"path": str(svn_dir / "libs")})
+                ET.SubElement(entry, "wc-status", {"item": "normal", "props": "none", "wc-locked": "true"})
+            return doc
+        with mock_patch("svnwt.svn.xml", side_effect=locked_ext_xml):
+            with self.assertRaisesRegex(Error, "locked"):
+                extract(self.project, "svn")
+            with self.assertRaisesRegex(Error, "locked"):
+                extract(self.project, "svn", paths=["libs/lib.txt"])
+            scoped = extract(self.project, "svn", paths=["app.txt"])
+            self.assertIn(b"+edit under lock", scoped)
 
 
 if __name__ == "__main__":

@@ -276,6 +276,82 @@ class WorktreeLifecycleTests(SvnwtTestCase):
         self.assertEqual(self.project.state()["worktrees"]["a"]["base"], self.project.state()["baseline"])
         self.assertEqual((wt / "sync_flag.txt").read_bytes(), b"via --sync\n")
 
+    def test_remove_refuses_assume_unchanged_and_skip_worktree_hidden_edits(self):
+        self.initialize()
+        for flag, undo_flag, name in (
+            ("--assume-unchanged", "--no-assume-unchanged", "assumed"),
+            ("--skip-worktree", "--no-skip-worktree", "skipped"),
+        ):
+            with self.subTest(flag=flag):
+                self.project.create(name)
+                wt = self.project.workspace(name)
+                original = (wt / "app.txt").read_bytes()
+                git(wt, "update-index", flag, "app.txt")
+                (wt / "app.txt").write_bytes(b"hidden local edit\n")
+                with self.assertRaisesRegex(Error, "assume-unchanged/skip-worktree"):
+                    self.project.remove(name)
+                self.assertTrue((wt / "app.txt").is_file())
+                self.assertEqual((wt / "app.txt").read_bytes(), b"hidden local edit\n")
+                git(wt, "update-index", undo_flag, "app.txt")
+                (wt / "app.txt").write_bytes(original)
+                self.project.remove(name)
+
+    def test_update_overrides_branch_merge_options_and_verifies_integration(self):
+        wt = self.initialize()
+        (wt / "local.txt").write_bytes(b"local commit\n")
+        git(wt, "add", "local.txt")
+        git(wt, "commit", "-m", "local branch")
+        for idx, opt in enumerate(("--no-commit", "--squash"), start=1):
+            (self.seed / "app.txt").write_bytes(f"remote v{idx}\n".encode())
+            svn(self.seed, "commit", "-m", f"upstream {idx}")
+            latest = self.project.sync()
+            git(wt, "config", "branch.svnwt/a.mergeOptions", opt)
+            self.project.update("a")
+            self.assertEqual(self.project.state()["worktrees"]["a"]["base"], latest)
+            git(wt, "merge-base", "--is-ancestor", latest, "HEAD")
+
+        # Post-merge guard: if git merge exits 0 without integrating baseline, base must NOT advance.
+        (self.seed / "app.txt").write_bytes(b"remote v3\n")
+        svn(self.seed, "commit", "-m", "upstream 3")
+        previous = self.project.state()["worktrees"]["a"]["base"]
+        self.project.sync()
+        real_git = git
+        def fake_noop_merge(cwd, *args, **kwargs):
+            if args and args[0] == "merge":
+                return b""
+            return real_git(cwd, *args, **kwargs)
+        with mock_patch("svnwt.project.git", side_effect=fake_noop_merge):
+            with self.assertRaisesRegex(Error, "without integrating"):
+                self.project.update("a")
+        self.assertEqual(self.project.state()["worktrees"]["a"]["base"], previous)
+
+    def test_readonly_commands_do_not_rewrite_git_index_or_reject_stat_dirty_binary(self):
+        wt_a = self.initialize()
+        self.project.create("b")
+        wt_b = self.project.workspace("b")
+        (wt_a / "remove.txt").write_bytes(b"local change\n")
+        # Touching binary.dat mtime without changing bytes must not fail diff extraction.
+        bin_path = wt_a / "binary.dat"
+        bin_stat = bin_path.stat()
+        os.utime(bin_path, (bin_stat.st_atime, bin_stat.st_mtime + 10))
+        for wt, cmd in (
+            (wt_b, ("status",)),
+            (wt_a, ("diff", "a")),
+            (wt_b, ("merge", "a", "b", "--dry-run")),
+        ):
+            with self.subTest(command=cmd):
+                index = Path(git(wt, "rev-parse", "--git-path", "index").decode().strip())
+                if not index.is_absolute():
+                    index = wt / index
+                target_file = wt / "app.txt"
+                info = target_file.stat()
+                os.utime(target_file, (info.st_atime, info.st_mtime + 10))
+                before_index = index.read_bytes()
+                before_state = self.project.state_file.read_bytes()
+                run([sys.executable, "-m", "svnwt", "--config", self.config_path, *cmd], cwd=self.project_root)
+                self.assertEqual(self.project.state_file.read_bytes(), before_state)
+                self.assertEqual(index.read_bytes(), before_index)
+
 
 if __name__ == "__main__":
     unittest.main()

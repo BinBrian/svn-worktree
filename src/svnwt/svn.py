@@ -1,10 +1,54 @@
 from collections import deque
+import os
 from pathlib import Path
 import shlex
 import xml.etree.ElementTree as ET
 
 from .config import contained, is_relative_to
 from .process import Error, svn
+
+
+def chunk_entries(entries, max_items=100, max_chars=16000):
+    batch, chars = [], 0
+    for relative, path in entries:
+        arg = str(path) + "@"
+        if batch and (len(batch) >= max_items or chars + len(arg) > max_chars):
+            yield batch
+            batch, chars = [], 0
+        batch.append((relative, arg))
+        chars += len(arg) + 1
+    if batch:
+        yield batch
+
+
+def build_path_index(entries):
+    by_key = {}
+    for relative, path in entries:
+        by_key[os.path.normcase(os.path.abspath(str(path)))] = relative
+        try:
+            by_key[os.path.normcase(str(path.resolve()))] = relative
+        except OSError:
+            pass
+    return by_key
+
+
+def resolve_xml_target(wc, raw_path, by_key):
+    target = Path(raw_path)
+    if not target.is_absolute():
+        target = wc / target
+    candidates = [os.path.normcase(os.path.abspath(str(target)))]
+    try:
+        candidates.append(os.path.normcase(str(target.resolve())))
+    except OSError:
+        pass
+    for key in candidates:
+        if key in by_key:
+            return by_key[key]
+    return raw_path
+
+
+def _paths_overlap(rel, paths):
+    return any(rel == name or rel.startswith(name + "/") or name.startswith(rel + "/") for name in paths)
 
 
 def xml(root, *args):
@@ -146,7 +190,7 @@ def _is_dirty(status):
     )
 
 
-def _iter_statuses(copies):
+def _iter_wc_statuses(copies):
     for wc, document in copies:
         for entry in document.iter("entry"):
             status = entry.find("wc-status")
@@ -157,7 +201,12 @@ def _iter_statuses(copies):
             path = Path(entry.attrib["path"])
             if not path.is_absolute():
                 path = wc / path
-            yield path, status.attrib
+            yield wc, path, status.attrib
+
+
+def _iter_statuses(copies):
+    for _, path, status in _iter_wc_statuses(copies):
+        yield path, status
 
 
 def statuses(root, no_ignore=False, *, strict_externals=False):
@@ -208,14 +257,24 @@ def local_changes(root, paths=()):
     copies, _, missing_externals = _discover(root, no_ignore=False, strict_externals=False)
     for ext_path in missing_externals:
         ext_rel = ext_path.relative_to(root).as_posix()
-        if not paths or any(ext_rel == name or ext_rel.startswith(name + "/") or name.startswith(ext_rel + "/") for name in paths):
+        if not paths or _paths_overlap(ext_rel, paths):
             raise Error(f"External checkout is missing: {ext_path}")
-    entries = list(_iter_statuses(copies))
+    entries = list(_iter_wc_statuses(copies))
     nonempty = set()
-    for path, status in entries:
+    for _, path, status in entries:
+        rel = path.relative_to(root).as_posix()
+        if status.get("wc-locked") == "true":
+            if not paths or rel == "." or _paths_overlap(rel, paths):
+                raise Error(f"SVN working copy is locked at {path}; run 'svn cleanup' before continuing")
+        if status.get("moved-to") or status.get("moved-from"):
+            if not paths or _paths_overlap(rel, paths):
+                raise Error("SVN property, copy, move, switch and conflict changes are unsupported")
         if status.get("item") == "added" and path.is_file():
             nonempty.update(parent for parent in path.parents if is_relative_to(parent, root))
-    for path, status in entries:
+    matched = []
+    deleted_by_wc = {}
+    base_check_by_wc = {}
+    for wc, path, status in entries:
         rel = path.relative_to(root).as_posix()
         if paths and not any(rel == name or rel.startswith(name + "/") for name in paths):
             continue
@@ -234,13 +293,33 @@ def local_changes(root, paths=()):
         contained(root, rel)
         if path.is_dir() and item == "added" and path in nonempty:
             continue
-        if path.is_dir() or (item == "deleted" and _entry(xml(path.parent, "info", str(path) + "@"), f"info {path}").get("kind") == "dir"):
+        if path.is_dir():
             raise Error("Directory additions/deletions must be transferred as explicit file changes; empty directories are unsupported")
+        matched.append((wc, rel, path, item))
+        if item == "deleted":
+            deleted_by_wc.setdefault(wc, []).append((rel, path))
         if item in {"modified", "deleted"}:
-            props = xml(path.parent, "proplist", "-r", "BASE", str(path) + "@")
-            if list(props.iter("property")):
-                raise Error(f"SVN files with properties require a later compatibility layer: {rel}")
-            before[rel] = svn(path.parent, "cat", "-r", "BASE", str(path) + "@")
+            base_check_by_wc.setdefault(wc, []).append((rel, path))
+    for wc, batch_entries in deleted_by_wc.items():
+        for chunk in chunk_entries(batch_entries):
+            doc = xml(wc, "info", *(arg for _, arg in chunk))
+            info_entries = doc.findall("entry")
+            if len(info_entries) != len(chunk):
+                raise Error(f"Unexpected SVN XML output for info in {wc}")
+            for entry in info_entries:
+                if entry.get("kind") == "dir":
+                    raise Error("Directory additions/deletions must be transferred as explicit file changes; empty directories are unsupported")
+    for wc, batch_entries in base_check_by_wc.items():
+        by_key = build_path_index(batch_entries)
+        for chunk in chunk_entries(batch_entries):
+            doc = xml(wc, "proplist", "-r", "BASE", *(arg for _, arg in chunk))
+            for target in doc.findall("target"):
+                if next(target.iter("property"), None) is not None:
+                    rel = resolve_xml_target(wc, target.attrib.get("path", ""), by_key)
+                    raise Error(f"SVN files with properties require a later compatibility layer: {rel}")
+    for wc, rel, path, item in matched:
+        if item in {"modified", "deleted"}:
+            before[rel] = svn(wc, "cat", "-r", "BASE", str(path) + "@")
         if item != "deleted":
             after[rel] = path.read_bytes()
     return before, after

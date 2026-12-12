@@ -16,8 +16,8 @@ else:
     import fcntl
 
 from .config import contained, is_link
-from .files import init_git
-from .process import Error, git, svn
+from .files import find_path_conflict, init_git, is_case_insensitive
+from .process import Error, git, svn, write_progress
 from . import svn as svn_api
 
 DEFAULT_LOCK_TIMEOUT = 30.0
@@ -67,13 +67,13 @@ def _hide_dir_on_windows(path):
         attrs = get_attrs(str(path))
         if attrs == 0xFFFFFFFF:
             err = ctypes.WinError(ctypes.get_last_error())
-            print(f"[svnwt] warning: could not read attributes for {path}: {err}", file=sys.stderr, flush=True)
+            write_progress(f"[svnwt] warning: could not read attributes for {path}: {err}\n")
             return
         if not (attrs & 0x02) and not set_attrs(str(path), attrs | 0x02):
             err = ctypes.WinError(ctypes.get_last_error())
-            print(f"[svnwt] warning: could not mark {path} hidden: {err}", file=sys.stderr, flush=True)
+            write_progress(f"[svnwt] warning: could not mark {path} hidden: {err}\n")
     except Exception as exc:
-        print(f"[svnwt] warning: could not mark {path} hidden: {exc}", file=sys.stderr, flush=True)
+        write_progress(f"[svnwt] warning: could not mark {path} hidden: {exc}\n")
 
 
 def save(path, value):
@@ -200,11 +200,38 @@ class Project:
 
     def assert_no_git_operation(self, path):
         for operation in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"):
-            pending = Path(git(path, "rev-parse", "--git-path", operation).decode().strip())
+            pending = Path(git(path, "rev-parse", "--git-path", operation, no_optional_locks=True).decode().strip())
             if not pending.is_absolute():
                 pending = path / pending
             if pending.exists():
                 raise Error("Finish the existing Git operation before running this command")
+
+    def _validate_manifest(self, commit):
+        manifest_path = self.meta / "baselines" / (commit + ".json")
+        if not manifest_path.is_file():
+            raise Error(f"Missing baseline manifest: {commit}")
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise Error(f"Invalid baseline manifest for {commit}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise Error(f"Invalid baseline manifest for {commit}: expected JSON object")
+        if data.get("git_commit") != commit:
+            raise Error(f"Invalid baseline manifest for {commit}: git_commit mismatch")
+        sources = data.get("sources")
+        if not isinstance(sources, list) or not sources:
+            raise Error(f"Invalid baseline manifest for {commit}: sources must be a non-empty list")
+        for source in sources:
+            if not isinstance(source, dict):
+                raise Error(f"Invalid baseline manifest for {commit}: each source must be an object")
+            for field in ("path", "url", "repository_uuid"):
+                value = source.get(field)
+                if not isinstance(value, str) or not value:
+                    raise Error(f"Invalid baseline manifest for {commit}: invalid source {field}")
+            revision = source.get("revision")
+            if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+                raise Error(f"Invalid baseline manifest for {commit}: invalid source revision")
+        return data
 
     def _assert_no_nested_git(self):
         for parent, dirs, files in os.walk(self.repo, followlinks=False):
@@ -244,8 +271,10 @@ class Project:
     def sync(self, state=None):
         state = self.state() if state is None else state
         existing = state.get("baseline")
+        previous = None
         if existing:
             self.check_repo(state)
+            previous = self._validate_manifest(existing)
         with phase("Check SVN source revision"):
             remote = svn_api.xml(self.meta, "info", self.config.url).find("entry")
             if remote is None:
@@ -277,7 +306,6 @@ class Project:
                 if path and any(part.casefold() in {".svn", ".git"} for part in Path(path.decode("utf-8")).parts):
                     raise Error("Version-control metadata must not be tracked by Git")
             if existing:
-                previous = json.loads((self.meta / "baselines" / (existing + ".json")).read_text(encoding="utf-8"))
                 if not git(self.repo, "diff", "--cached", "--name-only") and sources == previous["sources"]:
                     print("[svnwt] Sources unchanged; keeping existing baseline.", file=sys.stderr, flush=True)
                     return existing
@@ -292,11 +320,14 @@ class Project:
         if not (self.repo / ".svn").is_dir() or not (self.repo / ".git").is_dir():
             raise Error("Internal repo must contain both SVN and Git metadata")
         self.assert_no_git_operation(self.repo)
-        if git(self.repo, "symbolic-ref", "HEAD").decode().strip() != "refs/heads/main":
+        if git(self.repo, "symbolic-ref", "HEAD", no_optional_locks=True).decode().strip() != "refs/heads/main":
             raise Error("Internal repository must remain on main")
-        if git(self.repo, "rev-parse", "HEAD").decode().strip() != state["baseline"]:
+        if git(self.repo, "rev-parse", "HEAD", no_optional_locks=True).decode().strip() != state["baseline"]:
             raise Error("Internal HEAD differs from recorded baseline")
-        if git(self.repo, "status", "--porcelain", "--ignored", "--untracked-files=all", "--", ".", ":(exclude,glob)**/.svn/**"):
+        if git(
+            self.repo, "status", "--porcelain", "--ignored", "--untracked-files=all", "--", ".", ":(exclude,glob)**/.svn/**",
+            no_optional_locks=True,
+        ):
             raise Error("Internal repository was modified; inspect .svnwt/repo before syncing")
         svn_api.assert_clean(self.repo, managed_git=True)
 
@@ -330,11 +361,22 @@ class Project:
         state = self.state()
         self.assert_no_git_operation(path)
         try:
-            git(path, "symbolic-ref", "--quiet", "HEAD")
+            git(path, "symbolic-ref", "--quiet", "HEAD", no_optional_locks=True)
         except Error as exc:
             raise Error("Workspace HEAD is detached; switch to or create a branch before removing so commits are preserved") from exc
-        if git(path, "status", "--porcelain", "--untracked-files=all", "--ignored"):
+        if git(path, "status", "--porcelain", "--untracked-files=all", "--ignored", no_optional_locks=True):
             raise Error("Workspace has modified, untracked or ignored files; removal refused")
+        hidden = [
+            record.decode("utf-8", "replace")
+            for record in git(path, "ls-files", "-v", "-z", no_optional_locks=True).split(b"\0")
+            if record and not record.startswith(b"H ")
+        ]
+        if hidden:
+            sample = ", ".join(item[2:] if len(item) > 2 else item for item in hidden[:5])
+            raise Error(
+                f"Workspace has assume-unchanged/skip-worktree or special index entries ({sample}); "
+                f"clear index flags before removing"
+            )
         git(self.repo, "worktree", "remove", str(path), progress=True)
         del state["worktrees"][name]
         self.store(state)
@@ -345,7 +387,7 @@ class Project:
         recorded = entry["base"]
         root = self.workspace(name)
         try:
-            git(root, "merge-base", "--is-ancestor", recorded, "HEAD")
+            git(root, "merge-base", "--is-ancestor", recorded, "HEAD", no_optional_locks=True)
         except Error as exc:
             raise Error(
                 f"Workspace history diverged from recorded base {recorded[:12]}; pass --base <commit> to choose a comparison point"
@@ -355,7 +397,7 @@ class Project:
             return recorded
         candidates = [
             line.strip()
-            for line in git(root, "merge-base", "--all", "HEAD", latest).decode().splitlines()
+            for line in git(root, "merge-base", "--all", "HEAD", latest, no_optional_locks=True).decode().splitlines()
             if line.strip()
         ]
         if len(candidates) > 1:
@@ -365,12 +407,17 @@ class Project:
         if not candidates or candidates[0] == recorded:
             return recorded
         merged = candidates[0]
-        if not (self.meta / "baselines" / (merged + ".json")).is_file():
-            return recorded
         try:
-            git(root, "merge-base", "--is-ancestor", recorded, merged)
+            git(root, "merge-base", "--is-ancestor", recorded, merged, no_optional_locks=True)
         except Error:
             return recorded
+        try:
+            self._validate_manifest(merged)
+        except Error as exc:
+            raise Error(
+                f"Baseline manifest for merged base {merged[:12]} is missing or corrupted ({exc}); "
+                f"run 'svnwt doctor' or pass --base <commit> to choose a comparison point"
+            ) from exc
         return merged
 
     def update(self, name, *, sync=False):
@@ -378,33 +425,43 @@ class Project:
         if name == "svn":
             raise Error("Use native svn update for the configured SVN working copy")
         state = self.state()
-        if git(path, "status", "--porcelain", "--untracked-files=all"):
+        if git(path, "status", "--porcelain", "--untracked-files=all", no_optional_locks=True):
             raise Error("Commit or preserve local changes before updating a worktree")
         self.assert_no_git_operation(path)
         base = state["worktrees"][name]["base"]
         try:
-            git(path, "merge-base", "--is-ancestor", base, "HEAD")
+            git(path, "merge-base", "--is-ancestor", base, "HEAD", no_optional_locks=True)
         except Error as exc:
             raise Error(f"Workspace history diverged from recorded base {base[:12]}; reconcile manually before updating") from exc
         if sync:
             self.sync(state)
-        ignored = [p.decode("utf-8") for p in git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z").split(b"\0") if p]
-        if ignored:
-            merge_base = git(path, "merge-base", "HEAD", state["baseline"]).decode().strip()
-            incoming_raw = git(
-                path, "diff", "--name-only", "--diff-filter=AMCR", "-z", merge_base, state["baseline"]
+        ignored = [
+            p.decode("utf-8")
+            for p in git(
+                path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", no_optional_locks=True
             ).split(b"\0")
-            ignore_case = os.name == "nt" or git(path, "config", "--bool", "core.ignorecase", ok=(0, 1)).decode().strip() == "true"
-            norm = str.casefold if ignore_case else (lambda s: s)
-            incoming = {norm(p.decode("utf-8")) for p in incoming_raw if p}
-            for item in ignored:
-                norm_item = norm(item)
-                if any(norm_item == inc or norm_item.startswith(inc + "/") or inc.startswith(norm_item + "/") for inc in incoming):
-                    raise Error(f"Baseline update would overwrite local ignored file: {item}")
+            if p
+        ]
+        if ignored:
+            merge_base = git(path, "merge-base", "HEAD", state["baseline"], no_optional_locks=True).decode().strip()
+            incoming = [
+                p.decode("utf-8")
+                for p in git(
+                    path, "diff", "--name-only", "--diff-filter=AMCR", "-z", merge_base, state["baseline"],
+                    no_optional_locks=True,
+                ).split(b"\0")
+                if p
+            ]
+            conflict = find_path_conflict(ignored, incoming, ignore_case=is_case_insensitive(path))
+            if conflict is not None:
+                raise Error(f"Baseline update would overwrite local ignored file: {conflict}")
         try:
-            git(path, "merge", "--no-edit", "--no-overwrite-ignore", "--progress", state["baseline"], progress=True)
+            git(
+                path, "merge", "--commit", "--no-squash", "--ff", "--no-edit", "--no-overwrite-ignore", "--progress",
+                state["baseline"], progress=True,
+            )
         except Error as exc:
-            merge_head = Path(git(path, "rev-parse", "--git-path", "MERGE_HEAD").decode().strip())
+            merge_head = Path(git(path, "rev-parse", "--git-path", "MERGE_HEAD", no_optional_locks=True).decode().strip())
             if not merge_head.is_absolute():
                 merge_head = path / merge_head
             if merge_head.exists():
@@ -413,6 +470,13 @@ class Project:
                     f"(or run 'git merge --abort' to cancel)"
                 ) from exc
             raise Error(f"Baseline merge failed; base was not advanced: {exc.summary or str(exc)}") from exc
+        self.assert_no_git_operation(path)
+        try:
+            git(path, "merge-base", "--is-ancestor", state["baseline"], "HEAD", no_optional_locks=True)
+        except Error as exc:
+            raise Error(
+                f"Baseline merge completed without integrating {state['baseline'][:12]} into HEAD; base was not advanced"
+            ) from exc
         state["worktrees"][name]["base"] = state["baseline"]
         self.store(state)
 
@@ -420,14 +484,21 @@ class Project:
         state = self.state()
         self.check_repo(state)
         if full:
-            git(self.repo, "fsck", "--no-reflogs", "--progress", progress=True)
-        for commit in {state["baseline"], *(entry["base"] for entry in state["worktrees"].values())}:
-            git(self.repo, "cat-file", "-e", commit + "^{commit}")
-            if not (self.meta / "baselines" / (commit + ".json")).is_file():
-                raise Error(f"Missing baseline manifest: {commit}")
+            git(self.repo, "fsck", "--no-reflogs", "--progress", progress=True, no_optional_locks=True)
+        commits = {state["baseline"], *(entry["base"] for entry in state["worktrees"].values())}
+        if full:
+            chain = git(
+                self.repo, "rev-list", "--first-parent", state["baseline"], no_optional_locks=True
+            ).decode().splitlines()
+            commits.update(line.strip() for line in chain if line.strip())
+        for commit in sorted(commits):
+            git(self.repo, "cat-file", "-e", commit + "^{commit}", no_optional_locks=True)
+            self._validate_manifest(commit)
         for name in state["worktrees"]:
             path = self.workspace(name)
-            common = Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
+            common = Path(
+                git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", no_optional_locks=True).decode().strip()
+            )
             if common.resolve() != (self.repo / ".git").resolve():
                 raise Error(f"Worktree belongs to another repository: {name}")
         if unquote(svn_api.info(self.config.svn_path)["url"].rstrip("/")) != unquote(self.config.url):

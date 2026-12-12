@@ -62,7 +62,13 @@ class BaselineSyncTests(SvnwtTestCase):
             "https://svn.example.com/trunk?",
             "https://svn.example.com/trunk#",
             "https://user:pass@svn.example.com/trunk",
+            "https://@svn.example.com/trunk",
+            "https://bad host/trunk",
             "file:///",
+            "file://localhost:bad/trunk",
+            "file://localhost:8080/trunk",
+            "file://@localhost/trunk",
+            "file://bad host/trunk",
             "http:relative/trunk",
         ):
             bad_url_cfg = self.project_root / "bad_url.json"
@@ -72,6 +78,17 @@ class BaselineSyncTests(SvnwtTestCase):
             )
             with self.assertRaises(Error, msg=f"Should reject URL: {bad_url}"):
                 Config.load(bad_url_cfg)
+        for good_file_url in (
+            "file:///C:/repo/trunk",
+            "file://localhost/repo/trunk",
+            "file://server/share/repo",
+        ):
+            good_cfg = self.project_root / "good_url.json"
+            good_cfg.write_text(
+                json.dumps({"svn": {"url": good_file_url, "path": "checkout"}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(Config.load(good_cfg).url, good_file_url)
         self.assertTrue(_resolve_abs("nonexistent-relative-svnwt.json").is_absolute())
         if os.name == "nt":
             target_dir = self.project_root / "real_target"
@@ -293,6 +310,49 @@ class BaselineSyncTests(SvnwtTestCase):
         self.assertEqual((wt / "deps#1" / "lib.txt").read_bytes(), b"lib v1\n")
         status = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
         self.assertEqual(status["svn"], [])
+
+    def test_doctor_and_effective_base_reject_corrupted_or_missing_baseline_manifests(self):
+        from svnwt.patch import extract
+        wt = self.initialize()
+        (self.seed / "app.txt").write_bytes(b"second baseline\n")
+        svn(self.seed, "commit", "-m", "second baseline")
+        middle = self.project.sync()
+        git(wt, "merge", "--ff-only", middle)
+        (self.seed / "remove.txt").write_bytes(b"third baseline\n")
+        svn(self.seed, "commit", "-m", "third baseline")
+        latest = self.project.sync()
+        self.assertEqual(self.project.effective_base("a"), middle)
+        self.assertEqual(extract(self.project, "a"), b"")
+
+        # Corrupted latest manifest must fail doctor(full=True), doctor(full=False), and sync().
+        latest_file = self.project.meta / "baselines" / (latest + ".json")
+        saved_latest = latest_file.read_bytes()
+        for bad_content in (
+            "{}",
+            json.dumps({"git_commit": latest, "sources": []}),
+            json.dumps({"git_commit": latest, "sources": [{"path": ".", "url": self.url, "repository_uuid": "u", "revision": True}]}),
+            "{broken json",
+        ):
+            latest_file.write_text(bad_content, encoding="utf-8")
+            with self.assertRaisesRegex(Error, "Invalid baseline manifest"):
+                self.project.doctor(full=False)
+            with self.assertRaisesRegex(Error, "Invalid baseline manifest"):
+                self.project.doctor(full=True)
+            with self.assertRaisesRegex(Error, "Invalid baseline manifest"):
+                self.project.sync()
+        latest_file.write_bytes(saved_latest)
+        self.assertTrue(self.project.doctor(full=True)["ok"])
+
+        # Missing intermediate baseline manifest along first-parent chain must fail doctor() AND effective_base()/diff.
+        middle_file = self.project.meta / "baselines" / (middle + ".json")
+        saved_middle = middle_file.read_bytes()
+        middle_file.unlink()
+        with self.assertRaisesRegex(Error, "Missing baseline manifest"):
+            self.project.doctor(full=True)
+        with self.assertRaisesRegex(Error, "--base"):
+            extract(self.project, "a")
+        middle_file.write_bytes(saved_middle)
+        self.assertEqual(extract(self.project, "a"), b"")
 
 
 if __name__ == "__main__":
