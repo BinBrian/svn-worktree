@@ -56,7 +56,7 @@ def parser():
         if name == "merge":
             command.add_argument("target", help="Target workspace name ('svn' or a worktree name)")
             command.add_argument("--dry-run", action="store_true", help="Run preflight checks without writing files")
-        command.add_argument("--path", action="append", default=[], help="Filter by project-relative path (repeatable)")
+        command.add_argument("--path", action="append", default=[], help="Filter by path relative to the source workspace root (repeatable)")
         command.add_argument("--base", help="Explicit Git diff base commit for a worktree")
     return cli
 

@@ -21,7 +21,7 @@ svnwt merge feature-a feature-b --path src/module
 | `svn` | 原生 SVN 主工作副本（含目录型 External）的受控修改、已 `svn add` 新增与已 `svn delete` 删除 |
 | worktree 默认 | 该 worktree 当前有效基线（自动识别已合入的合法基线提交）到当前工作文件的累计净差异（含暂存与未暂存；新文件须先 `git add`） |
 | worktree `--base <commit>` | 显式指定 Git 比较起点，适用于自行变基/重置历史后重选参照 |
-| `--path <relative-path>` | 按项目根目录相对路径过滤，可重复指定并在读取文件内容前生效 |
+| `--path <relative-path>` | 相对于来源工作区的代码根目录，与当前目录无关。例如过滤 `worktrees/feature-a/src/module` 时传 `--path src/module`。可重复指定，在读取文件内容前生效 |
 
 ## 提取与合并准则
 

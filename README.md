@@ -1,58 +1,66 @@
 # svn-worktree
 
+English | [简体中文](README.zh-CN.md)
+
 [![CI](https://github.com/BinBrian/svn-worktree/actions/workflows/ci.yml/badge.svg)](https://github.com/BinBrian/svn-worktree/actions/workflows/ci.yml)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-基于 Git Worktree 的 SVN 本地多线开发拓展工具，CLI 为 `svnwt`。
+A local Git Worktree extension for SVN working copies, exposed via the `svnwt` CLI.
 
-保留原生 SVN 主工作副本作为唯一权威交付与提交入口，通过本地 Git Worktree 提供相互隔离的多线开发空间，并按需在空间之间交换纯文本差异。
+Keep your native SVN working copy as the single authoritative surface for review and commits, isolate parallel tasks and AI coding agents in local Git worktrees, and exchange clean UTF-8 text diffs on demand.
 
-![svn-worktree 架构图](docs/architecture.svg)
+![svn-worktree architecture](docs/architecture.svg)
 
-## 背景
+## Background
 
-- 单一本地 SVN 工作副本同时承载需求开发、缺陷修复与临时改动，多任务并行极易互相干扰。
-- 团队维持单开发分支协作模式，不便为本地并行任务频繁维护远端 SVN 分支或切换本地部署目录。
-- 希望在保留现有 SVN 开发与提交流程的前提下，引入独立的多线工作区与 AI 协作开发能力，充分利用 Git 的本地提交与回档，最终将净改动干净汇总回原生 SVN 主工作副本提交。
+- Working on features, bug fixes, and local experiments in a single SVN working copy causes constant interference between parallel tasks.
+- Teams collaborating on a single SVN development branch prefer not to maintain extra remote SVN branches or juggle multiple deployment directories.
+- `svn-worktree` keeps your existing SVN workflow intact while adding isolated local Git worktrees—so you can commit and roll back freely in Git, then deliver one clean net change back into the native SVN working copy.
 
-## 快速上手
+## Quick Start
 
-依赖 Python 3.8+、Git CLI 与 SVN CLI（运行时零第三方依赖）。
+Requires Python 3.8+, Git CLI, and SVN CLI (zero third-party Python runtime dependencies).
 
 ```sh
 python -m pip install -e .
 ```
 
-在已有原生 SVN 主工作副本的父目录（项目根目录）下，5 步即可跑通完整开发与交付：
+From the parent directory (project root) of your existing native SVN working copy:
 
 ```sh
-# 1. 接入已有原生 SVN 主工作副本并初始化内部基线（可选 --worktrees <dir>）
+# 1. Attach your existing native SVN working copy and initialize the internal baseline (optional --worktrees <dir>)
 svnwt init my-project
 
-# 2. 创建独立开发线 worktree
+# 2. Create an isolated task worktree
 svnwt create feature-a
 
-# 3. 在 worktree 内按 Git 习惯开发与提交（新增文件需先 git add）
+# 3. Develop and commit freely in Git inside the worktree (stage new files with git add)
 cd worktrees/feature-a
-# ... 编辑代码 ...
+# ... edit files ...
 git add -A && git commit -m "implement feature-a"
 cd ../..
 
-# 4. 预检并将净差异合入原生 SVN 主工作副本
+# 4. Preflight and merge the net diff back into the native SVN working copy
 svnwt merge feature-a svn --dry-run
 svnwt merge feature-a svn
 
-# 5. 在原生 SVN 主工作副本复核差异并正式提交
+# 5. Review and commit natively in SVN
 cd my-project
 svn status && svn diff
 svn commit -m "feat: implement feature-a"
 ```
 
-首次 `init` 会将 SVN 来源和目录布局写入 `.svnwt/state.json`。如需自定义容器目录，请在首次初始化时指定 `--worktrees`。重复执行 `init` 可复用相同绑定。若提示状态损坏，请保留整个 `.svnwt/` 目录及其中的 Git 历史供排查。
+Run `svnwt --help` for all commands, or see [docs/architecture.md](docs/architecture.md) for architecture and subsystem details.
 
-更多命令可通过 `svnwt --help` 查看，完整架构与使用规范见 [docs/architecture.md](docs/architecture.md)。
+## Coding agents
 
-## 开源协议
+The [svnwt skill](skills/svnwt/SKILL.md) guides agents through workspace selection, baseline updates, patch previews and delivery. Install the CLI separately, then copy the entire [skills/svnwt](skills/svnwt) directory to your agent's skills directory. For a project-local Codex installation, use `.agents/skills/svnwt/` in the target project. Keep the bundled references alongside `SKILL.md`.
 
-本项目基于 [MIT License](LICENSE) 开源。
+Example request: `Use $svnwt to preview only the src/login changes from feature-a into SVN. Report missing files and stop before applying.`
+
+See the [skill evaluations](evals/README.md) to try the workflows in disposable local repositories.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

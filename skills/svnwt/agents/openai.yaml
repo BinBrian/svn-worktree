@@ -1,0 +1,3 @@
+interface:
+  display_name: "svnwt"
+  short_description: "Manage SVN baselines and isolated Git worktrees"
