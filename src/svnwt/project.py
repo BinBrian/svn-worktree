@@ -15,13 +15,38 @@ if os.name == "nt":
 else:
     import fcntl
 
-from .config import contained, is_link
+from .config import Config, STATE_SCHEMA, _reject_json_constant, _resolve_abs, contained, is_link, meta_dir, state_path
 from .files import find_path_conflict, init_git, is_case_insensitive
 from .process import Error, git, svn, write_progress
 from . import svn as svn_api
 
 DEFAULT_LOCK_TIMEOUT = 30.0
 _LOCK_CONTENTION_ERRNOS = {errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN), 36}
+_WORKTREE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _valid_worktree_name(name):
+    return name not in {"svn", "main"} and _WORKTREE_NAME.fullmatch(name) is not None
+
+
+def _validate_state(state, config):
+    baseline = state.get("baseline")
+    if not isinstance(baseline, str) or not _COMMIT_ID.fullmatch(baseline):
+        raise Error("Invalid state file: expected a full baseline commit ID")
+    if not isinstance(state.get("worktrees"), dict):
+        raise Error("Invalid state file: worktrees must be a JSON object")
+    container = config.worktrees_rel
+    for name, entry in state["worktrees"].items():
+        if not _valid_worktree_name(name) or not isinstance(entry, dict):
+            raise Error(f"Invalid state file: invalid worktree entry {name!r}")
+        if entry.get("path") != f"{container}/{name}":
+            raise Error(f"Invalid state file: worktree {name!r} has an invalid path")
+        if entry.get("branch") != f"svnwt/{name}":
+            raise Error(f"Invalid state file: worktree {name!r} has an invalid branch")
+        base = entry.get("base")
+        if not isinstance(base, str) or len(base) != len(baseline) or not _COMMIT_ID.fullmatch(base):
+            raise Error(f"Invalid state file: worktree {name!r} has an invalid base")
 
 
 def atomic_write_bytes(path, content):
@@ -79,6 +104,29 @@ def _hide_dir_on_windows(path):
 def save(path, value):
     payload = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     atomic_write_bytes(path, payload)
+
+
+def _read_state_file(root, state_file):
+    raw = None
+    for attempt in range(10):
+        try:
+            raw = state_file.read_text(encoding="utf-8")
+            break
+        except FileNotFoundError as exc:
+            raise Error("Project is not initialized; run svnwt init") from exc
+        except PermissionError:
+            if os.name != "nt" or attempt == 9:
+                raise
+            time.sleep(0.01)
+    try:
+        state = json.loads(raw, parse_constant=_reject_json_constant)
+    except ValueError as exc:
+        raise Error(f"Invalid state file {state_file}: {exc}") from exc
+    if not isinstance(state, dict) or state.get("schema") != STATE_SCHEMA:
+        raise Error("Unsupported or corrupted state schema; reinitialize with current svnwt version")
+    config = Config.from_state(root, state)
+    _validate_state(state, config)
+    return config, state
 
 
 def _lock_timeout(timeout):
@@ -149,54 +197,64 @@ def phase(message):
 class Project:
     def __init__(self, config):
         self.config = config
-        self.meta = config.root / ".svnwt"
-        if is_link(self.meta):
-            raise Error("Management directory must not be a link")
+        self.meta = meta_dir(config.root)
         self.repo = self.meta / "repo"
         if is_link(self.repo):
             raise Error("Internal repository must not be a link")
-        self.state_file = self.meta / "state.json"
+        self.state_file = state_path(self.meta)
         self.locks_dir = self.meta / "locks"
+
+    @classmethod
+    def open(cls, root):
+        root = _resolve_abs(root)
+        meta = meta_dir(root)
+        state_file = state_path(meta)
+        if not state_file.exists():
+            if (meta / "repo").exists():
+                raise Error("Incomplete initialization: preserve .svnwt/repo for inspection")
+            raise Error("Project is not initialized; run svnwt init")
+        config, _ = _read_state_file(root, state_file)
+        return cls(config)
 
     @contextmanager
     def lock(self, *, create_meta=False, timeout=None):
         if create_meta:
             self.meta.mkdir(exist_ok=True)
-        elif not self.state_file.exists():
+        elif not state_path(self.meta).exists():
             raise Error("Project is not initialized; run svnwt init")
         with _acquire_file_lock(self.locks_dir / "project.lock", "project", timeout=timeout):
             yield
 
     @contextmanager
     def workspace_lock(self, name, *, timeout=None):
-        if not self.state_file.exists():
+        if not state_path(self.meta).exists():
             raise Error("Project is not initialized; run svnwt init")
-        if name != "svn" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        if name != "svn" and not _valid_worktree_name(name):
             raise Error(f"Unknown workspace: {name}")
         lock_name = "svn.lock" if name == "svn" else f"wt-{name}.lock"
         with _acquire_file_lock(self.locks_dir / lock_name, f"workspace '{name}'", timeout=timeout):
             yield
 
     def state(self):
-        raw = None
-        for attempt in range(10):
-            try:
-                raw = self.state_file.read_text(encoding="utf-8")
-                break
-            except FileNotFoundError as exc:
-                raise Error("Project is not initialized; run svnwt init") from exc
-            except PermissionError:
-                if os.name != "nt" or attempt == 9:
-                    raise
-                time.sleep(0.01)
-        state = json.loads(raw)
-        expected = [self.config.url, str(self.config.svn_path), str(self.config.worktrees)]
-        if state.get("schema") != 2 or state.get("config") != expected:
-            raise Error("State version or configuration differs from initialized project")
+        loaded, state = _read_state_file(self.config.root, state_path(self.meta))
+        if loaded != self.config:
+            raise Error("Project state configuration differs from initialized project")
         return state
 
+    def _matches_source(self, url, repository_uuid):
+        return (unquote((url or "").rstrip("/")) == unquote(self.config.url)
+                and repository_uuid == self.config.repository_uuid)
+
+    def check_svn_identity(self, path=None):
+        target = self.config.svn_path if path is None else path
+        identity = svn_api.wc_root_info(target)
+        if unquote((identity["url"] or "").rstrip("/")) != unquote(self.config.url):
+            raise Error("SVN working copy URL differs from initialized project")
+        if identity["repository_uuid"] != self.config.repository_uuid:
+            raise Error("SVN working copy repository UUID differs from initialized project")
+
     def store(self, state):
-        save(self.state_file, state)
+        save(state_path(self.meta), state)
 
     def assert_no_git_operation(self, path):
         for operation in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"):
@@ -211,16 +269,20 @@ class Project:
         if not manifest_path.is_file():
             raise Error(f"Missing baseline manifest: {commit}")
         try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            data = json.loads(manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
         except (OSError, ValueError) as exc:
             raise Error(f"Invalid baseline manifest for {commit}: {exc}") from exc
         if not isinstance(data, dict):
             raise Error(f"Invalid baseline manifest for {commit}: expected JSON object")
         if data.get("git_commit") != commit:
             raise Error(f"Invalid baseline manifest for {commit}: git_commit mismatch")
-        sources = data.get("sources")
+        self._validate_sources(data.get("sources"), commit)
+        return data
+
+    def _validate_sources(self, sources, commit):
         if not isinstance(sources, list) or not sources:
             raise Error(f"Invalid baseline manifest for {commit}: sources must be a non-empty list")
+        paths = set()
         for source in sources:
             if not isinstance(source, dict):
                 raise Error(f"Invalid baseline manifest for {commit}: each source must be an object")
@@ -231,7 +293,20 @@ class Project:
             revision = source.get("revision")
             if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
                 raise Error(f"Invalid baseline manifest for {commit}: invalid source revision")
-        return data
+            path = source["path"]
+            if path in paths:
+                raise Error(f"Invalid baseline manifest for {commit}: duplicate source {path}")
+            paths.add(path)
+            if path == ".":
+                if not self._matches_source(source["url"], source["repository_uuid"]):
+                    raise Error(f"Invalid baseline manifest for {commit}: SVN source identity differs")
+            else:
+                external = source.get("external")
+                if (not isinstance(external, dict) or not isinstance(external.get("definition"), str)
+                        or not external["definition"].strip() or not isinstance(external.get("revision_fixed"), bool)):
+                    raise Error(f"Invalid baseline manifest for {commit}: invalid external definition at {path}")
+        if "." not in paths:
+            raise Error(f"Invalid baseline manifest for {commit}: missing root source")
 
     def _assert_no_nested_git(self):
         for parent, dirs, files in os.walk(self.repo, followlinks=False):
@@ -245,25 +320,25 @@ class Project:
             ]
 
     def initialize(self):
-        self.meta.mkdir(exist_ok=True)
-        if self.state_file.exists():
+        if state_path(self.meta).exists():
             state = self.state()
             self.doctor(full=False)
             _hide_dir_on_windows(self.meta)
             return state["baseline"]
         if self.repo.exists():
             raise Error("Incomplete initialization: preserve .svnwt/repo for inspection")
-        svn_dir = self.config.svn_path
-        if svn_dir.exists():
-            if unquote(svn_api.info(svn_dir)["url"].rstrip("/")) != unquote(self.config.url):
-                raise Error("Existing SVN working copy URL differs from config")
-        state = {"schema": 2, "config": [self.config.url, str(svn_dir), str(self.config.worktrees)], "worktrees": {}}
-        with tempfile.TemporaryDirectory(dir=self.meta, prefix="init-") as temp:
-            stage = Path(temp)
-            if not svn_dir.exists():
-                svn(stage, "checkout", self.config.url, "wc", progress=True)
-                svn_dir.parent.mkdir(parents=True, exist_ok=True)
-                (stage / "wc").rename(svn_dir)
+        self.check_svn_identity(self.config.svn_path)
+        self.meta.mkdir(exist_ok=True)
+        state = {
+            "schema": STATE_SCHEMA,
+            "svn": {
+                "path": self.config.svn_rel,
+                "url": self.config.url,
+                "repository_uuid": self.config.repository_uuid,
+            },
+            "worktrees_dir": self.config.worktrees_rel,
+            "worktrees": {},
+        }
         self.sync(state)
         _hide_dir_on_windows(self.meta)
         return state["baseline"]
@@ -276,13 +351,15 @@ class Project:
             self.check_repo(state)
             previous = self._validate_manifest(existing)
         with phase("Check SVN source revision"):
-            remote = svn_api.xml(self.meta, "info", self.config.url).find("entry")
+            remote = svn_api.xml(self.meta, "info", self.config.url + "@").find("entry")
             if remote is None:
                 raise Error("Unexpected SVN info output for configured URL")
             revision = remote.attrib["revision"]
+            if not self._matches_source(remote.findtext("url"), remote.findtext("repository/uuid")):
+                raise Error("Remote SVN source identity differs from initialized project")
         if existing:
             identity = svn_api.info(self.repo)
-            if unquote(identity["url"]) != unquote(remote.findtext("url")) or identity["repository_uuid"] != remote.findtext("repository/uuid"):
+            if not self._matches_source(identity["url"], identity["repository_uuid"]):
                 raise Error("Internal SVN checkout belongs to a different source")
             with phase(f"Incremental SVN update to r{revision}, including externals"):
                 svn(self.meta, "update", "-r", revision, str(self.repo) + "@", progress=True)
@@ -294,6 +371,7 @@ class Project:
                 init_git(self.repo)
         with phase("Collect source manifest"):
             sources = svn_api.manifest(self.repo, managed_git=True)
+            self._validate_sources(sources, f"r{revision}")
             self._assert_no_nested_git()
         with phase("Stage and commit Git baseline"):
             git(self.repo, "add", "--all", "--force", "--", ".", ":(exclude,glob)**/.svn/**")
@@ -331,17 +409,18 @@ class Project:
             raise Error("Internal repository was modified; inspect .svnwt/repo before syncing")
         svn_api.assert_clean(self.repo, managed_git=True)
 
-    def workspace(self, name):
+    def workspace(self, name, state=None):
         if name == "svn":
             return self.config.svn_path
-        entry = self.state()["worktrees"].get(name)
+        state = self.state() if state is None else state
+        entry = state["worktrees"].get(name)
         if not entry:
             raise Error(f"Unknown workspace: {name}")
         return contained(self.config.root, entry["path"])
 
     def create(self, name):
         state = self.state()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name) or name in {"svn", "main"}:
+        if not _valid_worktree_name(name):
             raise Error("Use a non-reserved workspace name containing letters, digits, _ or -")
         if name in state["worktrees"]:
             raise Error("Workspace already registered")
@@ -385,7 +464,7 @@ class Project:
         state = self.state() if state is None else state
         entry = state["worktrees"][name]
         recorded = entry["base"]
-        root = self.workspace(name)
+        root = self.workspace(name, state)
         try:
             git(root, "merge-base", "--is-ancestor", recorded, "HEAD", no_optional_locks=True)
         except Error as exc:
@@ -495,12 +574,11 @@ class Project:
             git(self.repo, "cat-file", "-e", commit + "^{commit}", no_optional_locks=True)
             self._validate_manifest(commit)
         for name in state["worktrees"]:
-            path = self.workspace(name)
+            path = self.workspace(name, state)
             common = Path(
                 git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", no_optional_locks=True).decode().strip()
             )
             if common.resolve() != (self.repo / ".git").resolve():
                 raise Error(f"Worktree belongs to another repository: {name}")
-        if unquote(svn_api.info(self.config.svn_path)["url"].rstrip("/")) != unquote(self.config.url):
-            raise Error("SVN working copy URL differs from configuration")
+        self.check_svn_identity(self.config.svn_path)
         return {"ok": True, "worktrees": len(state["worktrees"])}

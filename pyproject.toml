@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "svn-worktree"
 version = "0.1.0a1"
-description = "Config-driven local Git worktree extension for SVN repositories"
+description = "Local Git worktree extension for SVN working copies"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.8"

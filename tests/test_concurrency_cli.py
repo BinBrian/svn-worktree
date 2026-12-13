@@ -19,25 +19,43 @@ except ImportError:
 
 class ConcurrencyAndCliTests(SvnwtTestCase):
     def test_cli_end_to_end_and_uninitialized_does_not_create_meta(self):
-        # Running status before init must fail without leaving .svnwt/ behind.
+        # Running status or invalid init before checkout must fail without leaving .svnwt/ behind.
         with self.assertRaises(Error):
-            run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"])
+            run([sys.executable, "-m", "svnwt", "-C", self.project_root, "status"])
+        with self.assertRaisesRegex(Error, "SVN working copy path is required"):
+            run([sys.executable, "-m", "svnwt", "-C", self.project_root, "init"])
+        with self.assertRaisesRegex(Error, "Not an existing SVN working copy root"):
+            run([sys.executable, "-m", "svnwt", "-C", self.project_root, "init", "checkout"])
         self.assertFalse((self.project_root / ".svnwt").exists())
-        init_out = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "init"]))
+
+        self.checkout_svn()
+        init_out = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "init", "checkout"]))
         self.assertIn("baseline", init_out)
-        run([sys.executable, "-m", "svnwt", "--config", self.config_path, "create", "feat"])
-        status = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
+        self.assertEqual(init_out["svn"], {"path": "checkout", "url": self.url, "repository_uuid": self.repo_uuid})
+        self.assertEqual(init_out["worktrees_dir"], "worktrees")
+        # Idempotent re-init without args and with matching args succeeds; conflicting args fail.
+        reinit_out = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "init"]))
+        self.assertEqual(reinit_out, init_out)
+        reinit_same = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "init", "checkout"]))
+        self.assertEqual(reinit_same, init_out)
+        with self.assertRaisesRegex(Error, "already initialized"):
+            run([sys.executable, "-m", "svnwt", "-C", self.project_root, "init", "other"])
+        with self.assertRaisesRegex(Error, "already initialized"):
+            run([sys.executable, "-m", "svnwt", "-C", self.project_root, "init", "checkout", "--worktrees", "other"])
+
+        run([sys.executable, "-m", "svnwt", "-C", self.project_root, "create", "feat"])
+        status = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "status"]))
         self.assertEqual(status["baseline"], init_out["baseline"])
         self.assertIn("feat", status["worktrees"])
         wt = self.project.workspace("feat")
         (wt / "app.txt").write_bytes(b"cli edit\n")
-        diff_out = run([sys.executable, "-m", "svnwt", "--config", self.config_path, "diff", "feat"])
+        diff_out = run([sys.executable, "-m", "svnwt", "-C", self.project_root, "diff", "feat"])
         self.assertIn(b"+cli edit", diff_out)
-        dry = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "feat", "svn", "--dry-run"]))
+        dry = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "feat", "svn", "--dry-run"]))
         self.assertTrue(dry["dry_run"])
         self.assertEqual(dry["files"], ["app.txt"])
         self.assertEqual((self.project.config.svn_path / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
-        merged = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "feat", "svn"]))
+        merged = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "feat", "svn"]))
         self.assertFalse(merged["dry_run"])
         self.assertEqual((self.project.config.svn_path / "app.txt").read_bytes(), b"cli edit\n")
         # Diverged base must report a clear message mentioning --base, not "git -c failed:".
@@ -46,7 +64,7 @@ class ConcurrencyAndCliTests(SvnwtTestCase):
         git(wt, "commit", "--allow-empty", "-m", "orphan")
         with self.assertRaisesRegex(Error, "--base"):
             extract(self.project, "feat")
-        doc = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "doctor"]))
+        doc = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "doctor"]))
         self.assertTrue(doc["ok"])
 
     def test_os_lock_auto_releases_after_hard_kill_and_readonly_does_not_block(self):
@@ -54,36 +72,34 @@ class ConcurrencyAndCliTests(SvnwtTestCase):
         (wt / "app.txt").write_bytes(b"parallel edit\n")
         holder_script = """
 import sys, time
-from pathlib import Path
-from svnwt.config import Config
 from svnwt.project import Project
-project = Project(Config.load(sys.argv[1]))
+project = Project.open(sys.argv[1])
 with project.lock():
     print("LOCKED", flush=True)
     time.sleep(30)
 """
         env = os.environ.copy()
         holder = subprocess.Popen(
-            [sys.executable, "-c", holder_script, str(self.config_path)],
+            [sys.executable, "-c", holder_script, str(self.project_root)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         try:
             self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
             # Read-only commands and merges targeting a different lock must NOT block on project.lock.
-            status = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
+            status = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "status"]))
             self.assertIn("a", status["worktrees"])
-            diff_out = run([sys.executable, "-m", "svnwt", "--config", self.config_path, "diff", "a"])
+            diff_out = run([sys.executable, "-m", "svnwt", "-C", self.project_root, "diff", "a"])
             self.assertIn(b"+parallel edit", diff_out)
-            dry = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "svn", "--dry-run"]))
+            dry = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "a", "svn", "--dry-run"]))
             self.assertEqual(dry["files"], ["app.txt"])
-            merged = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "svn"]))
+            merged = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "a", "svn"]))
             self.assertEqual(merged["files"], ["app.txt"])
             # A competing project-lock writer times out cleanly without telling users to delete lock files.
             old_timeout = os.environ.get("SVNWT_LOCK_TIMEOUT")
             os.environ["SVNWT_LOCK_TIMEOUT"] = "0.2"
             try:
                 with self.assertRaises(Error) as ctx:
-                    run([sys.executable, "-m", "svnwt", "--config", self.config_path, "create", "b"])
+                    run([sys.executable, "-m", "svnwt", "-C", self.project_root, "create", "b"])
                 self.assertIn("Timed out waiting for project lock", str(ctx.exception))
                 self.assertNotIn("removing", str(ctx.exception).lower())
             finally:
@@ -100,15 +116,34 @@ with project.lock():
             if holder.stderr:
                 holder.stderr.close()
         # OS kernel must immediately release the lock after hard kill; no manual lock cleanup needed.
-        created = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "create", "b"]))
+        created = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "create", "b"]))
         self.assertEqual(created["workspace"], "b")
 
+    def test_concurrent_init_reuses_only_the_winning_configuration(self):
+        self.checkout_svn()
+        args = [sys.executable, "-m", "svnwt", "-C", str(self.project_root), "init", "checkout"]
+        procs = [
+            (folder, subprocess.Popen(args + ["--worktrees", folder], stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            for folder in ("one", "two", "one", "two")
+        ]
+        results = [(folder, proc, proc.communicate(timeout=60)) for folder, proc in procs]
+        state = json.loads(self.project.state_file.read_text(encoding="utf-8"))
+        self.assertIn(state["worktrees_dir"], {"one", "two"})
+        for folder, proc, (out, err) in results:
+            if folder == state["worktrees_dir"]:
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(json.loads(out)["baseline"], state["baseline"])
+            else:
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertRegex(err, b"already initialized|configuration differs")
+
     def test_concurrent_cli_creates_serialize_cleanly_without_lost_updates(self):
+        self.checkout_svn()
         self.project.initialize()
         names = ("agent-1", "agent-2", "agent-3")
         procs = [
             subprocess.Popen(
-                [sys.executable, "-m", "svnwt", "--config", str(self.config_path), "create", name],
+                [sys.executable, "-m", "svnwt", "-C", str(self.project_root), "create", name],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             for name in names
@@ -155,28 +190,27 @@ with project.lock():
         (wt_b / "remove.txt").write_bytes(b"from b\n")
         holder_script = """
 import sys, time
-from svnwt.config import Config
 from svnwt.project import Project
-project = Project(Config.load(sys.argv[1]))
+project = Project.open(sys.argv[1])
 with project.workspace_lock("a"):
     print("LOCKED", flush=True)
     time.sleep(30)
 """
         holder = subprocess.Popen(
-            [sys.executable, "-c", holder_script, str(self.config_path)],
+            [sys.executable, "-c", holder_script, str(self.project_root)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
             self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
             # Disjoint merge (b -> c) must NOT be blocked by lock on a.
-            res = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "b", "c"]))
+            res = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "b", "c"]))
             self.assertEqual(res["files"], ["remove.txt"])
             # Chained merge reading from a (a -> b) MUST wait on a's lock instead of reading partial writes.
             old_timeout = os.environ.get("SVNWT_LOCK_TIMEOUT")
             os.environ["SVNWT_LOCK_TIMEOUT"] = "0.2"
             try:
                 with self.assertRaisesRegex(Error, "Timed out waiting for workspace 'a' lock"):
-                    run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "b"])
+                    run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "a", "b"])
             finally:
                 if old_timeout is None:
                     os.environ.pop("SVNWT_LOCK_TIMEOUT", None)
@@ -189,7 +223,7 @@ with project.workspace_lock("a"):
                 holder.stdout.close()
             if holder.stderr:
                 holder.stderr.close()
-        res_ab = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "merge", "a", "b"]))
+        res_ab = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "a", "b"]))
         self.assertEqual(res_ab["files"], ["app.txt"])
 
     def test_atomic_write_long_filename_and_batch_delete_interruption_reporting(self):
@@ -225,17 +259,26 @@ with project.workspace_lock("a"):
         git(wt, "add", "app.txt")
         git(wt, "commit", "-m", "edit in wt")
 
-        # Running without --config inside a deep worktree subdir discovers parent svnwt.json.
+        # Running without -C inside a deep worktree subdir discovers parent .svnwt/.
         deep_dir = wt / "libs" / "deep" / "nested"
         deep_dir.mkdir(parents=True)
         status = json.loads(run([sys.executable, "-m", "svnwt", "status"], cwd=deep_dir))
         self.assertIn("a", status["worktrees"])
 
-        # Explicit missing --config inside a valid project must fail without falling back to discovery.
-        with self.assertRaisesRegex(Error, "Invalid config"):
-            run([sys.executable, "-m", "svnwt", "--config", "missing.json", "status"], cwd=deep_dir)
+        # Explicit missing or uninitialized -C inside a valid project must fail without falling back to discovery.
+        with self.assertRaisesRegex(Error, "Project directory does not exist"):
+            run([sys.executable, "-m", "svnwt", "-C", "missing-dir", "status"], cwd=deep_dir)
+        with self.assertRaisesRegex(Error, "Project is not initialized"):
+            run([sys.executable, "-m", "svnwt", "-C", deep_dir, "status"], cwd=deep_dir)
+        self.assertFalse((deep_dir / ".svnwt").exists())
 
-        # Running without --config inside the native SVN working copy also discovers svnwt.json.
+        # Running init inside a subdirectory of an existing project must be refused.
+        with self.assertRaisesRegex(Error, "Already inside svnwt project"):
+            run([sys.executable, "-m", "svnwt", "init"], cwd=deep_dir)
+        with self.assertRaisesRegex(Error, "Already inside svnwt project"):
+            run([sys.executable, "-m", "svnwt", "init"], cwd=svn_dir)
+
+        # Running without -C inside the native SVN working copy also discovers .svnwt/.
         diff_out = run([sys.executable, "-m", "svnwt", "diff", "a"], cwd=svn_dir)
         self.assertIn(b"+nested cli edit", diff_out)
 
@@ -247,10 +290,26 @@ with project.workspace_lock("a"):
         self.assertEqual(updated, {"workspace": "a", "operation": "update"})
         self.assertEqual((wt / "from_sync.txt").read_bytes(), b"pulled via cli --sync\n")
 
+        # Custom --worktrees and project-internal absolute svn path normalize cleanly during CLI init.
+        custom_root = self.root / "custom-project"
+        custom_root.mkdir()
+        custom_svn = custom_root / "my-svn"
+        svn(self.root, "checkout", self.url, str(custom_svn))
+        custom_init = json.loads(
+            run(
+                [sys.executable, "-m", "svnwt", "init", str(custom_svn), "--worktrees", str(custom_root / "wts")],
+                cwd=custom_root,
+            )
+        )
+        self.assertEqual(custom_init["svn"]["path"], "my-svn")
+        self.assertEqual(custom_init["worktrees_dir"], "wts")
+        run([sys.executable, "-m", "svnwt", "create", "feat"], cwd=custom_root)
+        self.assertTrue((custom_root / "wts" / "feat" / "app.txt").is_file())
+
         # Outside any project directory, discovery reports a clear error.
-        isolated = self.root / "no-config-here"
+        isolated = self.root / "no-project-here"
         isolated.mkdir()
-        with self.assertRaisesRegex(Error, "svnwt.json not found"):
+        with self.assertRaisesRegex(Error, r"\.svnwt not found"):
             run([sys.executable, "-m", "svnwt", "status"], cwd=isolated)
 
 

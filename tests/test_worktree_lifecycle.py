@@ -212,7 +212,7 @@ class WorktreeLifecycleTests(SvnwtTestCase):
         self.assertIn(b"+resolved both", diff_data)
         self.assertNotIn(b"upstream_only.txt", diff_data)
         # Read-only status/diff must not mutate state.json or Git index.
-        status_out = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
+        status_out = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "status"]))
         self.assertEqual(status_out["worktrees"]["a"]["base"], base2)
         self.assertEqual(self.project.state_file.read_bytes(), state_bytes_before)
         self.assertEqual(wt_index.read_bytes(), index_bytes_before)
@@ -348,7 +348,7 @@ class WorktreeLifecycleTests(SvnwtTestCase):
                 os.utime(target_file, (info.st_atime, info.st_mtime + 10))
                 before_index = index.read_bytes()
                 before_state = self.project.state_file.read_bytes()
-                run([sys.executable, "-m", "svnwt", "--config", self.config_path, *cmd], cwd=self.project_root)
+                run([sys.executable, "-m", "svnwt", "-C", self.project_root, *cmd], cwd=self.project_root)
                 self.assertEqual(self.project.state_file.read_bytes(), before_state)
                 self.assertEqual(index.read_bytes(), before_index)
 

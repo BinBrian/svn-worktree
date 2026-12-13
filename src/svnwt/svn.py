@@ -62,13 +62,30 @@ def _entry(document, context):
     return entry
 
 
-def info(path):
-    entry = _entry(xml(path.parent, "info", str(path) + "@"), f"info {path}")
+def _source_info(entry):
     return {
         "url": entry.findtext("url"),
         "repository_uuid": entry.findtext("repository/uuid"),
         "revision": int(entry.attrib["revision"]),
     }
+
+
+def info(path):
+    return _source_info(_entry(xml(path.parent, "info", str(path) + "@"), f"info {path}"))
+
+
+def wc_root_info(path):
+    if not (path / ".svn").is_dir():
+        raise Error(f"Not an SVN working copy root: {path}")
+    entry = _entry(xml(path.parent, "info", str(path) + "@"), f"info {path}")
+    wcroot = entry.findtext("wc-info/wcroot-abspath")
+    try:
+        is_root = bool(wcroot) and os.path.samefile(wcroot, path)
+    except OSError:
+        is_root = False
+    if not is_root:
+        raise Error(f"Not an SVN working copy root: {path}")
+    return _source_info(entry)
 
 
 def _is_url(value):

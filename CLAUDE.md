@@ -2,9 +2,19 @@
 
 本文件适用于本仓库及其子目录。默认使用中文沟通，代码标识符、命令和日志保持原文。
 
-## 架构依据
+## 架构依据与文档索引
 
-涉及架构或职责边界的修改前，阅读 `README.md` 的“架构核心原则”；涉及命令行为时，阅读对应的“基线与开发线”“差异交换”或“并发与异常处理”章节。五条核心原则以 README 为准：文件结构一致、版本体系独立、开发空间隔离、差异按需交换、映射仅存在于边界。
+按改动范围先查阅对应文档，避免偏离既定不变量：
+
+| 改动场景 | 必读文档 |
+| --- | --- |
+| 架构原则、目录边界、首版范围与验证方式 | `docs/architecture.md` |
+| `init` / `sync` / `create` / `update` / `remove` / `status` / `doctor` 与 `state.json` | `docs/subsystems/baseline-worktree.md` |
+| `diff` / `merge`、Patch 预检与落盘、输出格式 | `docs/subsystems/patch-exchange.md` |
+| 锁顺序、原子写入、并发与异常恢复 | `docs/subsystems/concurrency.md` |
+| 路径别名、SVN 边界、Git 隔离、隐藏脏状态等已固化防护 | `docs/defensive-patterns.md` |
+
+五条核心原则以 `docs/architecture.md` 为准：文件结构一致、版本体系独立、开发空间隔离、差异按需交换、映射仅存在于边界。
 
 实现须保持以下约束：
 
@@ -20,7 +30,7 @@
 1. 阅读实际源码及调用方；存在 Git 仓库时检查 `git status` 和相关 diff，区分用户已有修改。
 2. 聚焦当前需求，优先使用标准库和已有工具；新增运行时依赖前说明必要性。解释器要求以 `pyproject.toml` 为准，运行前核对实际版本。
 3. 改动先做针对性验证；涉及基线、共享子进程或 Patch 引擎时，再运行完整测试。数据保护、性能及输出问题应有能复现故障的最小回归验证。
-4. 用户可见行为变化时同步 README；核对最终差异，报告实际执行的检查、结果及剩余限制。
+4. 用户可见行为变化时同步 `README.md` 与 `docs/` 对应文档（新增缺陷防护时沉淀至 `docs/defensive-patterns.md`）；核对最终差异，报告实际执行的检查、结果及剩余限制。
 
 ## 差异与数据保护
 
@@ -38,7 +48,7 @@
 
 ## 验证方式
 
-具体安装和运行方式见 README“开发验证”。从源码目录运行时，将 `src` 加入 `PYTHONPATH`，并使用符合项目要求的 Python：
+具体安装和运行方式见 `docs/architecture.md`“开发验证”。从源码目录运行时，将 `src` 加入 `PYTHONPATH`，并使用符合项目要求的 Python：
 
 ```powershell
 $env:PYTHONPATH = Join-Path (Get-Location) 'src'
@@ -49,4 +59,4 @@ python -m unittest discover -s tests -v
 
 ## 提交范围
 
-工具源码仓库与工具管理的内部 repo 分开。遵循 `.gitignore`，将业务工作副本、worktree、`.svnwt` 和用户 `svnwt.json` 留在本地；示例配置使用示例地址。密钥、凭据及真实环境连接信息不写入源码、文档或提交内容。
+工具源码仓库与工具管理的内部 repo 分开。遵循 `.gitignore`，将业务工作副本、worktree 和 `.svnwt` 留在本地；文档示例使用示例地址。密钥、凭据及真实环境连接信息不写入源码、文档或提交内容。

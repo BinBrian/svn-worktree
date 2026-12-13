@@ -1,4 +1,3 @@
-import json
 import os
 from pathlib import Path
 import tempfile
@@ -7,6 +6,7 @@ import unittest
 from svnwt.config import Config
 from svnwt.process import run, svn
 from svnwt.project import Project
+from svnwt import svn as svn_api
 
 
 def snapshot(root):
@@ -49,16 +49,21 @@ class SvnwtTestCase(unittest.TestCase):
         definitions = f"{self.external_url} libs\n-r 2 {self.external_url} fixed\n"
         svn(self.seed, "propset", "svn:externals", definitions, ".")
         svn(self.seed, "commit", "-m", "main content and external definitions")
+        self.repo_uuid = svn_api.info(self.seed)["repository_uuid"]
         self.project_root = self.root / "project"
         self.project_root.mkdir()
-        self.config_path = self.project_root / "svnwt.json"
-        self.config_path.write_text(
-            json.dumps({"svn": {"url": self.url, "path": "checkout"}}, indent=2) + "\n",
-            encoding="utf-8",
+        self.svn_path = self.project_root / "checkout"
+        self.project = Project(
+            Config.build(self.project_root, self.url, self.repo_uuid, "checkout")
         )
-        self.project = Project(Config.load(self.config_path))
+
+    def checkout_svn(self):
+        if not self.svn_path.exists():
+            svn(self.root, "checkout", self.url, str(self.svn_path))
+        return self.svn_path
 
     def initialize(self):
+        self.checkout_svn()
         self.project.initialize()
         self.project.create("a")
         return self.project.workspace("a")

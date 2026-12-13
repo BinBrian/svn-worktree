@@ -73,6 +73,7 @@ class SvnGuardTests(SvnwtTestCase):
             self.project.sync()
 
     def test_svn_special_symlink_is_rejected_on_all_platforms(self):
+        self.checkout_svn()
         if os.name == "nt":
             (self.seed / "sym.txt").write_bytes(b"link app.txt")
             svn(self.seed, "add", "sym.txt")
@@ -91,7 +92,7 @@ class SvnGuardTests(SvnwtTestCase):
         new_defs = f"{self.external_url} libs\n-r 2 {self.external_url} fixed\n{self.external_url} pending_ext\n"
         svn(svn_dir, "propset", "--", "svn:externals", new_defs, ".")
         # Status succeeds and reports the un-checked-out external.
-        status = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
+        status = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "status"]))
         self.assertIn("pending_ext", status["svn"])
         # Scoped diff on main-tree file succeeds.
         scoped = extract(self.project, "svn", paths=["app.txt"])

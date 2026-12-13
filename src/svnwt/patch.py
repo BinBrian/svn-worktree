@@ -1,6 +1,5 @@
 from pathlib import Path
 import tempfile
-from urllib.parse import unquote
 
 from .config import contained
 from .files import (
@@ -138,14 +137,9 @@ def target_dirty(root, is_svn):
     return {record[3:].decode("utf-8").rstrip("/") for record in status.split(b"\0") if record}
 
 
-def _check_svn_url(project, root):
-    if unquote(svn_api.info(root)["url"].rstrip("/")) != unquote(project.config.url):
-        raise Error("SVN working copy URL differs from configuration")
-
-
 def _check_target(project, name, root):
     if name == "svn":
-        _check_svn_url(project, root)
+        project.check_svn_identity(root)
         return
     common = Path(
         git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", no_optional_locks=True).decode().strip()

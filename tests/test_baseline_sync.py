@@ -6,7 +6,8 @@ import sys
 import unittest
 from unittest.mock import patch as mock_patch
 
-from svnwt.config import Config, _resolve_abs
+from svnwt.config import Config, STATE_SCHEMA, _resolve_abs
+from svnwt.patch import apply, extract
 from svnwt.process import Error, git, run, svn
 from svnwt.project import Project
 
@@ -18,88 +19,48 @@ except ImportError:
 
 class BaselineSyncTests(SvnwtTestCase):
     def test_config_path_safety(self):
-        missing_path = self.project_root / "missing_path.json"
-        missing_path.write_text(json.dumps({"svn": {"url": self.url}}), encoding="utf-8")
-        with self.assertRaisesRegex(Error, "svn.path is required"):
-            Config.load(missing_path)
-        for value in ("../outside", ".SVN", ".git", ".svnwt", "checkout/nested"):
-            config = self.project_root / "bad.json"
-            config.write_text(
-                json.dumps({"svn": {"url": self.url, "path": "checkout"}, "workspace": {"worktrees": value}}),
-                encoding="utf-8",
-            )
+        for value in ("../outside", ".SVN", ".git", ".svnwt", "checkout/nested", "."):
             with self.assertRaises(Error):
-                Config.load(config)
-        bad_ws = self.project_root / "bad_ws.json"
-        bad_ws.write_text(
-            json.dumps({"workspace": "not-an-object", "svn": {"url": self.url, "path": "checkout"}}),
-            encoding="utf-8",
-        )
-        with self.assertRaises(Error):
-            Config.load(bad_ws)
-        bad_root = self.project_root / "bad_root.json"
-        bad_root.write_text('["not-an-object"]', encoding="utf-8")
-        with self.assertRaisesRegex(Error, "JSON object"):
-            Config.load(bad_root)
-        malformed = self.project_root / "malformed.json"
-        malformed.write_text("{invalid json", encoding="utf-8")
-        with self.assertRaises(Error):
-            Config.load(malformed)
+                Config.build(self.project_root, self.url, self.repo_uuid, "checkout", worktrees=value)
+        with self.assertRaisesRegex(Error, "UUID"):
+            Config.build(self.project_root, self.url, "", "checkout")
+        for bad_state in (
+            ["not-an-object"],
+            {"schema": 2, "config": [self.url, "checkout", "worktrees"], "worktrees": {}},
+            {"schema": STATE_SCHEMA, "svn": "not-an-object", "worktrees_dir": "worktrees"},
+            {"schema": STATE_SCHEMA, "svn": {"url": self.url, "repository_uuid": self.repo_uuid, "path": str(self.svn_path)}, "worktrees_dir": "worktrees"},
+            {"schema": STATE_SCHEMA, "svn": {"url": self.url, "repository_uuid": self.repo_uuid, "path": "checkout"}, "worktrees_dir": str(self.project_root / "wts")},
+        ):
+            with self.assertRaises(Error):
+                Config.from_state(self.project_root, bad_state)
+        bad_meta = self.project_root / ".svnwt"
+        bad_meta.mkdir()
+        state_file = bad_meta / "state.json"
+        state_file.write_text("{invalid json", encoding="utf-8")
+        with self.assertRaisesRegex(Error, "Invalid state file"):
+            Project.open(self.project_root)
         for const in ("NaN", "Infinity", "-Infinity"):
-            bad_const = self.project_root / "bad_const.json"
-            bad_const.write_text(
-                f'{{"svn": {{"url": "{self.url}", "path": "checkout"}}, "extra": {const}}}',
+            state_file.write_text(
+                f'{{"schema": {STATE_SCHEMA}, "svn": {{"url": "{self.url}", "repository_uuid": "{self.repo_uuid}", "path": "checkout"}}, "worktrees_dir": "worktrees", "extra": {const}}}',
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(Error, "Invalid JSON constant"):
-                Config.load(bad_const)
-        for bad_url in (
-            "https:///trunk",
-            "https://svn.example.com:bad/trunk",
-            "https://svn.example.com:99999/trunk",
-            "https://svn.example.com:0/trunk",
-            "https://svn.example.com:/trunk",
-            "https://svn.example.com/trunk?",
-            "https://svn.example.com/trunk#",
-            "https://user:pass@svn.example.com/trunk",
-            "https://@svn.example.com/trunk",
-            "https://bad host/trunk",
-            "file:///",
-            "file://localhost:bad/trunk",
-            "file://localhost:8080/trunk",
-            "file://@localhost/trunk",
-            "file://bad host/trunk",
-            "http:relative/trunk",
-        ):
-            bad_url_cfg = self.project_root / "bad_url.json"
-            bad_url_cfg.write_text(
-                json.dumps({"svn": {"url": bad_url, "path": "checkout"}}),
-                encoding="utf-8",
-            )
-            with self.assertRaises(Error, msg=f"Should reject URL: {bad_url}"):
-                Config.load(bad_url_cfg)
-        for good_file_url in (
-            "file:///C:/repo/trunk",
-            "file://localhost/repo/trunk",
-            "file://server/share/repo",
-        ):
-            good_cfg = self.project_root / "good_url.json"
-            good_cfg.write_text(
-                json.dumps({"svn": {"url": good_file_url, "path": "checkout"}}),
-                encoding="utf-8",
-            )
-            self.assertEqual(Config.load(good_cfg).url, good_file_url)
-        self.assertTrue(_resolve_abs("nonexistent-relative-svnwt.json").is_absolute())
+                Project.open(self.project_root)
+        state_file.unlink()
+        bad_meta.rmdir()
+        for bad_url in ("", "http:relative/trunk", "https://bad host/trunk"):
+            with self.assertRaises(Error):
+                Config.build(self.project_root, bad_url, self.repo_uuid, "checkout")
+        self.assertEqual(
+            Config.build(self.project_root, "svn+ssh://alice@svn.example.com/repo/trunk/", self.repo_uuid, "checkout").url,
+            "svn+ssh://alice@svn.example.com/repo/trunk",
+        )
+        self.assertTrue(_resolve_abs("nonexistent-relative-project").is_absolute())
         if os.name == "nt":
             target_dir = self.project_root / "real_target"
             target_dir.mkdir()
             junction_ws = self.project_root / "junction_ws"
             junction_meta = self.project_root / ".svnwt"
-            jcfg = self.project_root / "jcfg.json"
-            jcfg.write_text(
-                json.dumps({"svn": {"url": self.url, "path": "real_target"}, "workspace": {"worktrees": "junction_ws"}}),
-                encoding="utf-8",
-            )
             try:
                 run(["cmd", "/c", "mklink", "/J", str(junction_ws), str(target_dir)])
             except Error:
@@ -114,34 +75,60 @@ class BaselineSyncTests(SvnwtTestCase):
                     return real_lstat(p)
                 with mock_patch("svnwt.config.os.lstat", side_effect=fake_lstat):
                     with self.assertRaisesRegex(Error, "Links are unsupported"):
-                        Config.load(jcfg)
+                        Config.build(self.project_root, self.url, self.repo_uuid, "real_target", worktrees="junction_ws")
+                    with self.assertRaisesRegex(Error, "Links are unsupported"):
+                        Config.build(self.project_root, self.url, self.repo_uuid, "real_target", worktrees=str(junction_ws))
                     with self.assertRaisesRegex(Error, "must not be a link"):
-                        Project(Config.load(self.config_path))
+                        Project.open(self.project_root)
                 junction_meta.rmdir()
+                junction_ws.rmdir()
             else:
                 try:
                     with self.assertRaisesRegex(Error, "Links are unsupported"):
-                        Config.load(jcfg)
+                        Config.build(self.project_root, self.url, self.repo_uuid, "real_target", worktrees="junction_ws")
+                    with self.assertRaisesRegex(Error, "Links are unsupported"):
+                        Config.build(self.project_root, self.url, self.repo_uuid, "real_target", worktrees=str(junction_ws))
                 finally:
                     os.rmdir(junction_ws)
                 run(["cmd", "/c", "mklink", "/J", str(junction_meta), str(target_dir)])
                 try:
                     with self.assertRaisesRegex(Error, "must not be a link"):
-                        Project(Config.load(self.config_path))
+                        Project.open(self.project_root)
                 finally:
                     os.rmdir(junction_meta)
         else:
             real_proj = self.root / "real-proj"
             real_sub = real_proj / "sub"
             real_sub.mkdir(parents=True)
-            real_cfg = real_proj / "svnwt.json"
-            real_cfg.write_text(json.dumps({"svn": {"url": self.url, "path": "real-wc"}}), encoding="utf-8")
+            real_meta = real_proj / ".svnwt"
+            real_meta.mkdir()
+            (real_meta / "state.json").write_text(
+                json.dumps({
+                    "schema": STATE_SCHEMA,
+                    "svn": {"path": "real-wc", "url": self.url, "repository_uuid": self.repo_uuid},
+                    "worktrees_dir": "worktrees",
+                    "baseline": "0" * 40,
+                    "worktrees": {},
+                }),
+                encoding="utf-8",
+            )
             other_dir = self.root / "other"
             other_dir.mkdir()
-            (other_dir / "svnwt.json").write_text(json.dumps({"svn": {"url": self.url, "path": "wrong-wc"}}), encoding="utf-8")
+            other_meta = other_dir / ".svnwt"
+            other_meta.mkdir()
+            (other_meta / "state.json").write_text(
+                json.dumps({
+                    "schema": STATE_SCHEMA,
+                    "svn": {"path": "wrong-wc", "url": self.url, "repository_uuid": self.repo_uuid},
+                    "worktrees_dir": "worktrees",
+                    "baseline": "0" * 40,
+                    "worktrees": {},
+                }),
+                encoding="utf-8",
+            )
             os.symlink(real_sub, other_dir / "link")
-            loaded = Config.load(other_dir / "link" / ".." / "svnwt.json")
-            self.assertEqual(loaded.svn_path.name, "real-wc")
+            loaded = Project.open(Config.discover_root(other_dir / "link"))
+            self.assertEqual(loaded.config.svn_path.name, "real-wc")
 
     def test_baseline_external_manifest_and_existing_svn_wc_are_independent(self):
         svn_dir = self.project.config.svn_path
@@ -156,11 +143,19 @@ class BaselineSyncTests(SvnwtTestCase):
         self.assertFalse((wt / "libs" / ".svn").exists())
         self.assertTrue((self.project.repo / ".svn").is_dir())
         self.assertTrue((self.project.repo / ".git").is_dir())
+        self.assertFalse((self.project_root / "svnwt.json").exists())
+        self.assertFalse((self.project.meta / "config.json").exists())
         if os.name == "nt":
             self.assertTrue(bool(os.stat(self.project.meta).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN))
         tracked = git(self.project.repo, "ls-files", "-z").decode().split("\0")
         self.assertFalse(any(".svn" in Path(path).parts or ".git" in Path(path).parts for path in tracked))
-        commit = self.project.state()["baseline"]
+        state = self.project.state()
+        self.assertEqual(state["schema"], STATE_SCHEMA)
+        self.assertEqual(state["svn"], {"path": "checkout", "url": self.url, "repository_uuid": self.repo_uuid})
+        self.assertEqual(state["worktrees_dir"], "worktrees")
+        reopened = Project.open(self.project_root)
+        self.assertEqual(reopened.config, self.project.config)
+        commit = state["baseline"]
         manifest = json.loads((self.project.meta / "baselines" / (commit + ".json")).read_text())
         sources = {entry["path"]: entry for entry in manifest["sources"]}
         self.assertEqual(set(sources), {".", "libs", "fixed"})
@@ -168,6 +163,78 @@ class BaselineSyncTests(SvnwtTestCase):
         self.assertTrue(sources["fixed"]["external"]["revision_fixed"])
         self.assertNotEqual(sources["."]["repository_uuid"], sources["libs"]["repository_uuid"])
         self.assertEqual(self.project.initialize(), commit)
+
+    def test_init_requires_existing_svn_wc_and_guards_uuid_and_switch(self):
+        # Missing native SVN working copy must fail instead of checking out automatically.
+        with self.assertRaisesRegex(Error, "Not an SVN working copy root"):
+            self.project.initialize()
+        self.assertFalse(self.svn_path.exists())
+        self.assertFalse(self.project.meta.exists())
+
+        wt = self.initialize()
+        # Switching the native SVN working copy must NOT cause sync() to follow the switched branch.
+        other_branch = (self.root / "repository").as_uri() + "/other-branch"
+        svn(self.root, "copy", self.url, other_branch, "-m", "branch")
+        other_seed = self.root / "other-seed"
+        svn(self.root, "checkout", other_branch, str(other_seed))
+        (other_seed / "app.txt").write_bytes(b"other branch only\n")
+        svn(other_seed, "commit", "-m", "edit other branch")
+        svn(self.svn_path, "switch", other_branch)
+        synced = self.project.sync()
+        manifest = json.loads((self.project.meta / "baselines" / (synced + ".json")).read_text())
+        root_source = next(entry for entry in manifest["sources"] if entry["path"] == ".")
+        self.assertEqual(root_source["url"], self.url)
+        self.assertEqual(root_source["repository_uuid"], self.repo_uuid)
+        self.assertEqual(root_source["revision"], 4)
+        self.assertEqual((self.project.repo / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
+        self.assertEqual(self.project.sync(), synced)
+        with self.assertRaisesRegex(Error, "SVN working copy URL differs"):
+            self.project.doctor(full=False)
+
+        # Replacing native WC with a different repository UUID must be rejected by doctor and merge->svn.
+        svn(self.svn_path, "switch", self.url)
+        (wt / "app.txt").write_bytes(b"wt edit\n")
+        patch_data = extract(self.project, "a")
+        fake_info = {"url": self.url, "repository_uuid": "00000000-0000-0000-0000-000000000000", "revision": 1}
+        with mock_patch("svnwt.project.svn_api.wc_root_info", return_value=fake_info):
+            with self.assertRaisesRegex(Error, "repository UUID differs"):
+                self.project.doctor(full=False)
+            with self.assertRaisesRegex(Error, "repository UUID differs"):
+                apply(self.project, "svn", patch_data, dry_run=True)
+
+    def test_init_rejects_versioned_subdirectory_with_stray_svn_metadata(self):
+        self.checkout_svn()
+        sub_wc = self.svn_path / "stray_sub"
+        sub_wc.mkdir()
+        svn(self.svn_path, "add", "stray_sub")
+        svn(self.svn_path, "commit", "-m", "add versioned subdirectory")
+        (sub_wc / ".svn").mkdir()
+        with self.assertRaisesRegex(Error, "Not an SVN working copy root"):
+            run([sys.executable, "-m", "svnwt", "-C", self.project_root, "init", "checkout/stray_sub"])
+        self.assertFalse(self.project.meta.exists())
+
+    def test_init_and_sync_with_at_sign_in_svn_url(self):
+        at_url = (self.root / "repository").as_uri() + "/v@beta"
+        svn(self.root, "mkdir", at_url + "@", "-m", "branch with at sign")
+        at_proj = self.root / "at-project"
+        at_proj.mkdir()
+        at_wc = at_proj / "wc"
+        svn(self.root, "checkout", at_url + "@", str(at_wc))
+        at_out = json.loads(run([sys.executable, "-m", "svnwt", "-C", at_proj, "init", "wc"]))
+        self.assertEqual(at_out["svn"]["url"], at_url)
+        self.assertEqual(json.loads(run([sys.executable, "-m", "svnwt", "-C", at_proj, "sync"]))["baseline"], at_out["baseline"])
+
+    def test_init_rechecks_checked_out_source_before_recording_baseline(self):
+        self.checkout_svn()
+        wrong_source = {"path": ".", "url": self.url, "repository_uuid": "other", "revision": 2}
+        with mock_patch("svnwt.project.svn_api.manifest", return_value=[wrong_source]):
+            with self.assertRaisesRegex(Error, "SVN source identity differs"):
+                self.project.initialize()
+        self.assertFalse(self.project.state_file.exists())
+        self.assertFalse((self.project.meta / "baselines").exists())
+        self.assertEqual(git(self.project.repo, "ls-files"), b"")
+        with self.assertRaisesRegex(Error, "Incomplete initialization"):
+            run([sys.executable, "-m", "svnwt", "-C", self.project_root, "init", "checkout"])
 
     def test_unchanged_sync_does_not_checkout_or_create_commit(self):
         self.initialize()
@@ -308,7 +375,7 @@ class BaselineSyncTests(SvnwtTestCase):
         svn(self.seed, "commit", "-m", "hash in external path")
         wt = self.initialize()
         self.assertEqual((wt / "deps#1" / "lib.txt").read_bytes(), b"lib v1\n")
-        status = json.loads(run([sys.executable, "-m", "svnwt", "--config", self.config_path, "status"]))
+        status = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "status"]))
         self.assertEqual(status["svn"], [])
 
     def test_doctor_and_effective_base_reject_corrupted_or_missing_baseline_manifests(self):
@@ -327,10 +394,14 @@ class BaselineSyncTests(SvnwtTestCase):
         # Corrupted latest manifest must fail doctor(full=True), doctor(full=False), and sync().
         latest_file = self.project.meta / "baselines" / (latest + ".json")
         saved_latest = latest_file.read_bytes()
+        root = next(item for item in json.loads(saved_latest)["sources"] if item["path"] == ".")
         for bad_content in (
             "{}",
             json.dumps({"git_commit": latest, "sources": []}),
             json.dumps({"git_commit": latest, "sources": [{"path": ".", "url": self.url, "repository_uuid": "u", "revision": True}]}),
+            json.dumps({"git_commit": latest, "sources": [dict(root, url=self.url + "/other")]}),
+            json.dumps({"git_commit": latest, "sources": [root, root]}),
+            json.dumps({"git_commit": latest, "sources": [root, dict(root, path="libs")]}),
             "{broken json",
         ):
             latest_file.write_text(bad_content, encoding="utf-8")

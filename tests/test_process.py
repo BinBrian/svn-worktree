@@ -95,8 +95,17 @@ sys.exit(0 if flag.exists() else 3)
         help_text = parser().format_help()
         for command in ("init", "sync", "status", "doctor", "create", "update", "remove", "diff", "merge"):
             self.assertIn(command, help_text)
-        self.assertIn("Initialize baseline repo", help_text)
+        self.assertIn("Attach an existing native SVN working copy", help_text)
+        self.assertIn("-C DIR, --project DIR", help_text)
+        self.assertNotIn("--config", help_text)
+        self.assertNotIn("svnwt.json", help_text)
         self.assertIn("Transfer text-only changes", help_text)
+        init_help = io.StringIO()
+        with redirect_stdout(init_help), self.assertRaises(SystemExit) as ctx:
+            parser().parse_args(["init", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("SVN_PATH", init_help.getvalue())
+        self.assertIn("--worktrees", init_help.getvalue())
         update_help = io.StringIO()
         with redirect_stdout(update_help), self.assertRaises(SystemExit) as ctx:
             parser().parse_args(["update", "--help"])
