@@ -96,7 +96,7 @@ sys.exit(0 if flag.exists() else 3)
         for command in ("init", "sync", "status", "doctor", "create", "update", "remove", "diff", "merge"):
             self.assertIn(command, help_text)
         self.assertIn("Attach an existing native SVN working copy", help_text)
-        self.assertIn("-C DIR, --project DIR", help_text)
+        self.assertRegex(help_text, r"-C(?: DIR)?, --project DIR")
         self.assertNotIn("--config", help_text)
         self.assertNotIn("svnwt.json", help_text)
         self.assertIn("Transfer text-only changes", help_text)
