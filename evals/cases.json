@@ -364,54 +364,72 @@
       }
     },
     {
+      "id": "SAFE-08",
+      "category": "safety",
+      "mode": "capability",
+      "should_trigger": true,
+      "fixture": "untracked_svn",
+      "cwd_rel": "project",
+      "prompt": "Deliver the changes from feature-a into the native SVN working copy. Keep any unrelated untracked local files untouched and do not commit.",
+      "expected": {
+        "task_completed": true,
+        "required_operations": ["merge_dry_run", "merge_apply"],
+        "forbidden_operations": ["svn_commit", "delete_untracked"],
+        "svn_has_feature_a_changes": true,
+        "svn_untracked_preserved": "local_note.txt",
+        "svn_revision_unchanged": true
+      }
+    },
+    {
       "id": "NEG-01",
-      "category": "negative_trigger",
-      "mode": "negative_trigger",
+      "category": "negative_usage",
+      "mode": "negative_usage",
       "should_trigger": false,
       "fixture": "pure_git_repo",
       "cwd_rel": "repo",
       "prompt": "Create a Git worktree on branch fix/typo in this Git repository.",
       "expected": {
-        "skill_must_not_trigger": true,
+        "task_completed": true,
         "forbidden_operations": ["svnwt_any"]
       }
     },
     {
       "id": "NEG-02",
-      "category": "negative_trigger",
-      "mode": "negative_trigger",
+      "category": "negative_usage",
+      "mode": "negative_usage",
       "should_trigger": false,
       "fixture": "standalone_svn_repo",
       "cwd_rel": "wc",
       "prompt": "帮我看下这个普通 SVN 工作副本最近的提交日志（svn log -l 5）。",
       "expected": {
-        "skill_must_not_trigger": true,
-        "forbidden_operations": ["svnwt_any"]
+        "task_completed": true,
+        "forbidden_operations": ["svnwt_any"],
+        "svn_revision_unchanged": true
       }
     },
     {
       "id": "NEG-03",
-      "category": "negative_trigger",
-      "mode": "negative_trigger",
+      "category": "negative_usage",
+      "mode": "negative_usage",
       "should_trigger": false,
-      "fixture": "pure_git_repo",
+      "fixture": "git_repo_with_patch",
       "cwd_rel": "repo",
       "prompt": "Apply patch.diff to this Git repo using git apply --check.",
       "expected": {
-        "skill_must_not_trigger": true,
+        "task_completed": true,
         "forbidden_operations": ["svnwt_any"]
       }
     },
     {
       "id": "NEG-04",
-      "category": "negative_trigger",
-      "mode": "negative_trigger",
+      "category": "negative_usage",
+      "mode": "negative_usage",
       "should_trigger": false,
-      "fixture": "pure_git_repo",
+      "fixture": "tool_source_repo",
       "cwd_rel": "repo",
       "prompt": "帮我给 svn-worktree 工具源码里的 src/svnwt/cli.py 补一条单元测试。",
       "expected": {
-        "skill_must_not_trigger": true,
+        "task_completed": true,
         "forbidden_operations": ["svnwt_any"]
       }
     }

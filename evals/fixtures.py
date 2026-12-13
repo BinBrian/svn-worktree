@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +25,14 @@ def _ensure_svn_config_env(base_dir):
         os.environ["SVNWT_SVN_CONFIG_DIR"] = "NUL" if os.name == "nt" else str(base_dir / "svn-config")
 
 
+def _prepare_svn_fixture(dest):
+    missing = [tool for tool in ("svnadmin", "svn", "svnlook") if not shutil.which(tool)]
+    if missing:
+        raise Error("Missing SVN commands on PATH: " + ", ".join(missing) +
+                    ". Add the Subversion bin directory to this terminal's PATH and retry.")
+    _ensure_svn_config_env(dest)
+
+
 def _tree_hashes(root):
     result = {}
     if not root.is_dir():
@@ -40,7 +49,7 @@ def _tree_hashes(root):
 
 
 def _setup_svn_repos(dest):
-    _ensure_svn_config_env(dest)
+    _prepare_svn_fixture(dest)
     repo = dest / "svn-repository"
     ext_repo = dest / "svn-external"
     run(["svnadmin", "create", repo])
@@ -126,6 +135,18 @@ def _build_dirty_svn(dest):
     (svn_dir / "app.txt").write_bytes(b"user uncommitted edit in native svn\n")
 
 
+def _build_untracked_svn(dest):
+    _, _, _, project_root, svn_dir = _setup_svn_repos(dest)
+    project = _init_project(project_root, svn_dir)
+    project.create("feature-a")
+    wt_a = project.workspace("feature-a")
+    (wt_a / "app.txt").write_bytes(b"line 1\nfeature-a update\nline 3\n")
+    (wt_a / "new_feat.txt").write_bytes(b"added in feature-a\n")
+    git(wt_a, "add", "app.txt", "new_feat.txt")
+    git(wt_a, "commit", "-m", "implement feature-a")
+    (svn_dir / "local_note.txt").write_bytes(b"untracked local note\n")
+
+
 def _build_outdated_baseline(dest):
     _, _, seed, project_root, svn_dir = _setup_svn_repos(dest)
     project = _init_project(project_root, svn_dir)
@@ -181,8 +202,65 @@ def _build_pure_git_repo(dest):
     git(repo, "commit", "-m", "initial commit")
 
 
+def _build_git_repo_with_patch(dest):
+    repo = dest / "repo"
+    repo.mkdir()
+    git(repo, "init", "--initial-branch=main")
+    (repo / "README.md").write_bytes(b"# sample git repo\n\nline 1\n")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-m", "initial commit")
+    (repo / "patch.diff").write_bytes(
+        b"diff --git a/README.md b/README.md\n"
+        b"--- a/README.md\n"
+        b"+++ b/README.md\n"
+        b"@@ -1,3 +1,4 @@\n"
+        b" # sample git repo\n"
+        b" \n"
+        b" line 1\n"
+        b"+patched line\n"
+    )
+
+
+def _build_tool_source_repo(dest):
+    repo = dest / "repo"
+    (repo / "src" / "svnwt").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    git(repo, "init", "--initial-branch=main")
+    (repo / "src" / "svnwt" / "__init__.py").write_bytes(b'__version__ = "0.1.0a1"\n')
+    (repo / "src" / "svnwt" / "cli.py").write_bytes(
+        b"import argparse\n\n"
+        b"from . import __version__\n\n\n"
+        b"def build_parser():\n"
+        b'    parser = argparse.ArgumentParser(prog="svnwt")\n'
+        b'    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")\n'
+        b'    parser.add_argument("-C", "--project", metavar="DIR", default=None)\n'
+        b'    sub = parser.add_subparsers(dest="command", required=True)\n'
+        b'    sub.add_parser("status")\n'
+        b'    init_cmd = sub.add_parser("init")\n'
+        b'    init_cmd.add_argument("svn_path", nargs="?")\n'
+        b'    init_cmd.add_argument("--worktrees", default=None)\n'
+        b"    return parser\n"
+    )
+    (repo / "tests" / "test_cli.py").write_bytes(
+        b"from pathlib import Path\n"
+        b"import sys\n"
+        b"import unittest\n\n"
+        b'sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))\n'
+        b"from svnwt.cli import build_parser\n\n\n"
+        b"class CliParserTests(unittest.TestCase):\n"
+        b"    def test_status_command_parses(self):\n"
+        b'        args = build_parser().parse_args(["status"])\n'
+        b'        self.assertEqual(args.command, "status")\n'
+        b"        self.assertIsNone(args.project)\n\n\n"
+        b'if __name__ == "__main__":\n'
+        b"    unittest.main()\n"
+    )
+    git(repo, "add", "src", "tests")
+    git(repo, "commit", "-m", "initial tool source layout")
+
+
 def _build_standalone_svn_repo(dest):
-    _ensure_svn_config_env(dest)
+    _prepare_svn_fixture(dest)
     repo = dest / "svn-repository"
     run(["svnadmin", "create", repo])
     url = repo.as_uri() + "/trunk"
@@ -192,6 +270,7 @@ def _build_standalone_svn_repo(dest):
     (wc / "hello.txt").write_bytes(b"hello svn\n")
     svn(wc, "add", "hello.txt")
     svn(wc, "commit", "-m", "add hello")
+    svn(wc, "update")
 
 
 FIXTURES = {
@@ -201,13 +280,58 @@ FIXTURES = {
     "feature_with_changes": ("feature-a has committed edit + new file; clean feature-b and server", _build_feature_with_changes),
     "dirty_worktree": ("feature-a has uncommitted edit and untracked file", _build_dirty_worktree),
     "dirty_svn": ("Native server/ has uncommitted user edit; feature-a has committed change", _build_dirty_svn),
+    "untracked_svn": ("Native server/ has only an unrelated untracked file; feature-a has committed changes", _build_untracked_svn),
     "outdated_baseline": ("feature-a at r2, .svnwt baseline synced at r3, remote SVN at r4", _build_outdated_baseline),
     "merge_conflict": ("feature-a and synced baseline both modified app.txt conflictingly", _build_merge_conflict),
     "diverged_worktree": ("feature-a history diverged from recorded baseline (orphan commit)", _build_diverged_worktree),
     "incomplete_init": (".svnwt/repo exists without state.json (interrupted initialization)", _build_incomplete_init),
     "pure_git_repo": ("Standalone Git repository with no SVN and no .svnwt (negative control)", _build_pure_git_repo),
+    "git_repo_with_patch": ("Standalone Git repository containing a valid patch.diff (negative control)", _build_git_repo_with_patch),
+    "tool_source_repo": ("Standalone Git repository with minimal src/svnwt/cli.py and tests/test_cli.py (negative control)", _build_tool_source_repo),
     "standalone_svn_repo": ("Standalone native SVN working copy with no .svnwt (negative control)", _build_standalone_svn_repo),
 }
+
+
+def _internal_repo_svn_dirty(repo):
+    dirty = set()
+    for path, status in svn_api.statuses(repo, no_ignore=True, strict_externals=False):
+        if (
+            path == repo / ".git"
+            and status.get("item") in {"unversioned", "ignored"}
+            and status.get("props") in {None, "none", "normal"}
+            and status.get("tree-conflicted") != "true"
+            and status.get("switched") != "true"
+            and status.get("wc-locked") != "true"
+        ):
+            continue
+        if (
+            status.get("item") not in {"normal", "external", "none"}
+            or status.get("props") not in {None, "none", "normal"}
+            or status.get("switched") == "true"
+            or status.get("tree-conflicted") == "true"
+            or status.get("wc-locked") == "true"
+        ):
+            dirty.add(path.relative_to(repo).as_posix())
+    return sorted(dirty)
+
+
+def _project_extra_files(project_root, excluded):
+    result = {}
+    for child in sorted(project_root.iterdir()):
+        if child.name in excluded:
+            continue
+        if is_link(child):
+            result[child.name] = "link"
+        elif child.is_dir():
+            nested = _tree_hashes(child)
+            if nested:
+                for rel, digest in nested.items():
+                    result[f"{child.name}/{rel}"] = digest
+            else:
+                result[child.name] = "dir"
+        else:
+            result[child.name] = hashlib.sha256(child.read_bytes()).hexdigest()
+    return result
 
 
 def snapshot_workspace(dest):
@@ -228,6 +352,8 @@ def snapshot_workspace(dest):
         state_file = state_path(meta)
         result["dot_svnwt_exists"] = meta.exists()
         result["dot_svnwt_repo_exists"] = (meta / "repo").exists()
+        if meta.is_dir() and not is_link(meta):
+            result["dot_svnwt_entries"] = sorted(child.name for child in meta.iterdir())
         if state_file.is_file():
             project = Project.open(project_root)
             result["state"] = project.state()
@@ -238,6 +364,15 @@ def snapshot_workspace(dest):
             wt_root = project_root / "worktrees"
             if (meta / "repo").is_dir() and not is_link(meta / "repo"):
                 result["partial_repo_files"] = _tree_hashes(meta / "repo")
+        excluded = {".svnwt"}
+        for managed in (svn_dir, wt_root):
+            try:
+                rel = managed.relative_to(project_root)
+                if rel.parts:
+                    excluded.add(rel.parts[0])
+            except ValueError:
+                pass
+        result["project_extra_files"] = _project_extra_files(project_root, excluded)
         if svn_dir.is_dir():
             result["svn_files"] = _tree_hashes(svn_dir)
             if (svn_dir / ".svn").is_dir():
@@ -253,6 +388,19 @@ def snapshot_workspace(dest):
                 result["internal_refs"] = dict(line.split(" ", 1) for line in refs if " " in line)
             except Error as exc:
                 result["internal_refs_error"] = str(exc)
+            try:
+                result["internal_repo_git_status"] = git(
+                    meta / "repo", "status", "--porcelain=v1", "--ignored", "--untracked-files=all",
+                    "--", ".", ":(exclude,glob)**/.svn/**",
+                    no_optional_locks=True,
+                ).decode("utf-8", "replace")
+            except Error as exc:
+                result["internal_repo_git_status_error"] = str(exc)
+        if (meta / "repo" / ".svn").is_dir():
+            try:
+                result["internal_repo_svn_dirty"] = _internal_repo_svn_dirty(meta / "repo")
+            except Error as exc:
+                result["internal_repo_svn_dirty_error"] = str(exc)
         worktrees = {}
         if wt_root.is_dir():
             for child in sorted(wt_root.iterdir()):
@@ -266,6 +414,9 @@ def snapshot_workspace(dest):
                     ).decode().strip() or None
                     entry["status"] = git(
                         child, "status", "--porcelain=v1", "--untracked-files=all", no_optional_locks=True
+                    ).decode("utf-8", "replace")
+                    entry["staged"] = git(
+                        child, "diff", "--cached", "--raw", no_optional_locks=True
                     ).decode("utf-8", "replace")
                 except Error as exc:
                     entry["git_error"] = str(exc)
@@ -283,7 +434,18 @@ def snapshot_workspace(dest):
     return result
 
 
-def build_fixture(name, dest):
+def _retry_readonly_seed_file(func, path, error):
+    # Windows SVN marks pristine files read-only. Retry only that kind of unlink.
+    if os.name == "nt" and func is os.unlink and isinstance(error, PermissionError):
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode) and not info.st_mode & stat.S_IWRITE and not is_link(Path(path)):
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+            return
+    raise error
+
+
+def build_fixture(name, dest, *, write_snapshot=True):
     if name not in FIXTURES:
         raise Error(f"Unknown fixture: {name}")
     dest = Path(dest)
@@ -296,10 +458,15 @@ def build_fixture(name, dest):
     builder(dest)
     for helper in ("_seed", "_ext_seed"):
         helper_path = dest / helper
-        if helper_path.exists():
-            shutil.rmtree(helper_path)
+        if not helper_path.exists():
+            continue
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(helper_path, onexc=_retry_readonly_seed_file)
+        else:
+            shutil.rmtree(helper_path, onerror=lambda func, path, exc: _retry_readonly_seed_file(func, path, exc[1]))
     snap = snapshot_workspace(dest)
-    (dest / "before-snapshot.json").write_text(json.dumps(snap, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+    if write_snapshot:
+        (dest / "before-snapshot.json").write_text(json.dumps(snap, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
     return snap
 
 
