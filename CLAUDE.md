@@ -19,6 +19,7 @@
 | `diff` / `merge`、Patch 预检与落盘、输出格式 | `docs/subsystems/patch-exchange.md` |
 | 锁顺序、原子写入、并发与异常恢复 | `docs/subsystems/concurrency.md` |
 | 路径别名、SVN 边界、Git 隔离、隐藏脏状态等已固化防护 | `docs/defensive-patterns.md` |
+| 下一阶段架构原则演进（差异传递原则）与待实施规划 | `docs/TODO.md` |
 
 五条核心原则以 `docs/architecture.md` 为准：文件结构一致、版本体系独立、开发空间隔离、差异按需交换、映射仅存在于边界。
 
