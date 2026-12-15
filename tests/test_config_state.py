@@ -27,6 +27,7 @@ def _write_state(root, *, svn_path="my-project", worktrees_dir="worktrees", sche
             "svn": {"path": svn_path, "url": FAKE_URL, "repository_uuid": FAKE_UUID},
             "worktrees_dir": worktrees_dir,
             "baseline": FAKE_BASELINE,
+            "ignores": [],
             "worktrees": {},
         }),
         encoding="utf-8",
@@ -92,9 +93,10 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
         (self.project_root / ".svnwt" / "repo").mkdir(parents=True)
         with self.assertRaisesRegex(Error, "Incomplete initialization"):
             Project.open(self.project_root)
-        _write_state(self.project_root, schema=2)
-        with self.assertRaisesRegex(Error, "Unsupported or corrupted state schema"):
+        _write_state(self.project_root, schema=3)
+        with self.assertRaisesRegex(Error, r"Unsupported or corrupted state schema.*preserve \.svnwt.*matching svnwt version") as cm:
             Project.open(self.project_root)
+        self.assertNotIn("reinitialize", str(cm.exception).lower())
 
         _write_state(self.project_root)
         deep = self.project_root / "my-project" / "sub"

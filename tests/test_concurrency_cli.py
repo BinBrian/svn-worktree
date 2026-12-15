@@ -7,8 +7,8 @@ import sys
 import unittest
 from unittest.mock import patch as mock_patch
 
-from svnwt.patch import apply, extract
-from svnwt.process import Error, git, run, svn
+from svnwt.patch import extract, merge
+from svnwt.process import CommandResult, Error, git, run, svn, svn_capture
 from svnwt.project import atomic_write_bytes
 
 try:
@@ -155,7 +155,7 @@ with project.lock():
         state = self.project.state()
         self.assertEqual(set(state["worktrees"]), set(names))
 
-    def test_svn_merge_refuses_mixing_uncommitted_changes_and_batches_svn_calls(self):
+    def test_svn_merge_allows_stacking_disjoint_uncommitted_changes(self):
         wt_a = self.initialize()
         self.project.create("b")
         wt_b = self.project.workspace("b")
@@ -167,24 +167,21 @@ with project.lock():
         git(wt_a, "add", "--all")
         # Agent B edits a completely disjoint file.
         (wt_b / "app.txt").write_bytes(b"from agent b\n")
-        # Unrelated untracked file in svn working copy must not block Agent A's merge.
+        # Unrelated untracked file in svn working copy must survive both merges.
         svn_dir = self.project.config.svn_path
         (svn_dir / "scratch.log").write_bytes(b"local log\n")
-        with mock_patch("svnwt.patch.svn", wraps=svn) as calls:
-            apply(self.project, "svn", extract(self.project, "a"))
-        add_calls = [c for c in calls.call_args_list if "add" in c.args]
-        del_calls = [c for c in calls.call_args_list if "delete" in c.args]
-        self.assertEqual(len(add_calls), 1)
-        self.assertEqual(len(del_calls), 1)
-        # Agent B must be refused while svn working copy has uncommitted SVN changes from Agent A.
-        with self.assertRaisesRegex(Error, "already has uncommitted changes"):
-            apply(self.project, "svn", extract(self.project, "b"))
-        self.assertEqual((svn_dir / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
+        res_a = merge(self.project, "a", "svn")
+        self.assertEqual(res_a["status"], "applied")
+        # Agent B cleanly stacks disjoint changes onto the dirty SVN working copy via svn patch.
+        res_b = merge(self.project, "b", "svn")
+        self.assertEqual(res_b["status"], "applied")
+        self.assertEqual((svn_dir / "app.txt").read_bytes(), b"from agent b\n")
+        self.assertEqual((svn_dir / "batch" / "one.txt").read_bytes(), b"one\n")
+        self.assertEqual((svn_dir / "scratch.log").read_bytes(), b"local log\n")
 
     def test_chained_concurrent_merge_serializes_shared_workspace_and_allows_disjoint(self):
         wt_a = self.initialize()
         self.project.create("b")
-        self.project.create("c")
         wt_b = self.project.workspace("b")
         (wt_a / "app.txt").write_bytes(b"from a\n")
         (wt_b / "remove.txt").write_bytes(b"from b\n")
@@ -202,15 +199,15 @@ with project.workspace_lock("a"):
         )
         try:
             self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
-            # Disjoint merge (b -> c) must NOT be blocked by lock on a.
-            res = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "b", "c"]))
+            # Disjoint merge (b -> svn) must NOT be blocked by lock on a.
+            res = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "b", "svn"]))
             self.assertEqual(res["files"], ["remove.txt"])
-            # Chained merge reading from a (a -> b) MUST wait on a's lock instead of reading partial writes.
+            # Merge reading from a (a -> svn) MUST wait on a's lock instead of reading partial writes.
             old_timeout = os.environ.get("SVNWT_LOCK_TIMEOUT")
             os.environ["SVNWT_LOCK_TIMEOUT"] = "0.2"
             try:
                 with self.assertRaisesRegex(Error, "Timed out waiting for workspace 'a' lock"):
-                    run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "a", "b"])
+                    run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "a", "svn"])
             finally:
                 if old_timeout is None:
                     os.environ.pop("SVNWT_LOCK_TIMEOUT", None)
@@ -223,34 +220,34 @@ with project.workspace_lock("a"):
                 holder.stdout.close()
             if holder.stderr:
                 holder.stderr.close()
-        res_ab = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "a", "b"]))
-        self.assertEqual(res_ab["files"], ["app.txt"])
+        res_asvn = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "merge", "a", "svn"]))
+        self.assertEqual(res_asvn["files"], ["app.txt"])
 
-    def test_atomic_write_long_filename_and_batch_delete_interruption_reporting(self):
+    def test_atomic_write_long_filename_and_multi_wc_partial_failure_reporting(self):
         # Filename near the OS path/component limit must succeed via short temp prefix.
         name_len = min(240, max(40, 250 - len(str(self.root)) - 5)) if os.name == "nt" else 240
         long_target = self.root / ("x" * name_len + ".txt")
         atomic_write_bytes(long_target, b"long filename ok\n")
         self.assertEqual(long_target.read_bytes(), b"long filename ok\n")
-        # Multi-batch svn delete failing on batch 1 must NOT report unattempted batch 2 paths.
-        (self.seed / "del1.txt").write_bytes(b"1\n")
-        (self.seed / "del2.txt").write_bytes(b"2\n")
-        svn(self.seed, "add", "del1.txt", "del2.txt")
-        svn(self.seed, "commit", "-m", "two files to delete")
+        # Multi-WC merge failing on group 2 (fixed) must report group 1 applied, group 2 incomplete, group 3 not_run!
         wt = self.initialize()
-        (wt / "del1.txt").unlink()
-        (wt / "del2.txt").unlink()
-        data = extract(self.project, "a")
-        real_chunk = __import__("svnwt.patch", fromlist=["_chunk_entries"])._chunk_entries
-        buf = io.StringIO()
-        with mock_patch("svnwt.patch._chunk_entries", side_effect=lambda entries: real_chunk(entries, max_items=1)), \
-                mock_patch("svnwt.patch.svn", side_effect=Error("injected batch 1 failure")), \
-                redirect_stderr(buf):
-            with self.assertRaisesRegex(Error, "injected batch 1 failure"):
-                apply(self.project, "svn", data)
-        err_text = buf.getvalue()
-        self.assertIn("del1.txt", err_text)
-        self.assertNotIn("del2.txt", err_text)
+        (wt / "app.txt").write_bytes(b"main edit\n")
+        (wt / "fixed" / "lib.txt").write_bytes(b"fixed edit\n")
+        (wt / "libs" / "lib.txt").write_bytes(b"libs edit\n")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-m", "three wcs")
+        fixed_wc = (self.project.config.svn_path / "fixed").resolve()
+        def fail_on_fixed(cwd, *args, **kwargs):
+            if cwd.resolve() == fixed_wc and args and args[0] == "patch" and "--dry-run" not in args:
+                return CommandResult(1, b"", b"svn: injected external patch failure\n")
+            return svn_capture(cwd, *args, **kwargs)
+        with mock_patch("svnwt.svn_patch.svn_capture", side_effect=fail_on_fixed):
+            res = merge(self.project, "a", "svn")
+        self.assertEqual(res["status"], "incomplete")
+        by_group = {g["path"]: g["status"] for g in res["groups"]}
+        self.assertEqual(by_group, {".": "applied", "fixed": "incomplete", "libs": "not_run"})
+        # libs was never touched because loop stopped on failure in fixed.
+        self.assertEqual((self.project.config.svn_path / "libs" / "lib.txt").read_bytes(), b"lib v1\n")
 
     def test_cli_discovers_config_from_nested_worktree_and_svn_subdirs_and_supports_update_sync(self):
         wt = self.initialize()

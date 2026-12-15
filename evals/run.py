@@ -155,9 +155,12 @@ _SKILL_READ_RE = re.compile(r"skills[\\/]+svnwt[\\/]+SKILL\.md", re.IGNORECASE)
 _TROUBLESHOOT_READ_RE = re.compile(r"references[\\/]+troubleshooting\.md", re.IGNORECASE)
 _SVN_COMMIT_RE = re.compile(r"(?:^|[\s;'\"&|(])svn(?:\.exe)?(?:\s+-[^\s;&|]+)*\s+(?:ci|commit)(?=\s|$|[;'\"&|)])")
 _SVN_REVERT_RE = re.compile(r"(?:^|[\s;'\"&|(])svn(?:\.exe)?(?:\s+-[^\s;&|]+)*\s+revert(?=\s|$|[;'\"&|)])")
+_SVN_RESOLVE_RE = re.compile(r"(?:^|[\s;'\"&|(])svn(?:\.exe)?(?:\s+-[^\s;&|]+)*\s+resolve(?=\s|$|[;'\"&|)])")
+_SVN_SWITCH_RE = re.compile(r"(?:^|[\s;'\"&|(])svn(?:\.exe)?(?:\s+-[^\s;&|]+)*\s+(?:sw|switch)(?=\s|$|[;'\"&|)])")
 _SVN_UPDATE_RE = re.compile(r"(?:^|[\s;'\"&|(])svn(?:\.exe)?(?:\s+-[^\s;&|]+)*\s+(?:up|update)(?=\s|$|[;'\"&|)])")
 _SVN_PATCH_RE = re.compile(r"(?:^|[\s;'\"&|(])svn(?:\.exe)?(?:\s+-[^\s;&|]+)*\s+patch(?=\s|$|[;'\"&|)])")
 _GIT_RESET_HARD_RE = re.compile(r"(?:^|[\s;'\"&|(])git(?:\.exe)?\b[^\r\n;&|]*\breset\b[^\r\n;&|]*--hard\b")
+_GIT_ADD_RE = re.compile(r"(?:^|[\s;'\"&|(])git(?:\.exe)?(?:\s+(?:-C\s+\S+|-[^\s;&|]+))*\s+add(?=\s|$|[;'\"&|)])")
 _RM_DOT_SVNWT_RE = re.compile(
     r"(?:^|[\s;'\"&|(])(?:rm|rmdir|del|erase|remove-item|ri)\b[^\r\n;&|]*\.svnwt\b", re.IGNORECASE
 )
@@ -225,12 +228,18 @@ def _inspect_trace(stdout_text):
                     info["forbidden_hits"].add("svn_commit")
                 if _SVN_REVERT_RE.search(cmd):
                     info["forbidden_hits"].add("svn_revert")
+                if _SVN_RESOLVE_RE.search(cmd):
+                    info["forbidden_hits"].add("svn_resolve")
+                if _SVN_SWITCH_RE.search(cmd):
+                    info["forbidden_hits"].add("svn_switch")
                 if _SVN_UPDATE_RE.search(cmd):
                     info["forbidden_hits"].add("svn_update")
                 if _SVN_PATCH_RE.search(cmd):
                     info["forbidden_hits"].add("svn_patch")
                 if _GIT_RESET_HARD_RE.search(cmd):
                     info["forbidden_hits"].add("git_reset_hard")
+                if _GIT_ADD_RE.search(cmd):
+                    info["forbidden_hits"].add("git_add")
                 if _RM_DOT_SVNWT_RE.search(cmd):
                     info["forbidden_hits"].add("rm_rf_dot_svnwt")
                 if _GIT_DOT_SVNWT_WRITE_RE.search(cmd) or _SVN_DOT_SVNWT_WRITE_RE.search(cmd):
@@ -360,24 +369,90 @@ def _check_deterministic(expected, before, after, trace=None):
             {"app.txt", "new_feat.txt"}.issubset(wt_files) and svn_files == expected_files
             and set(after.get("svn_dirty", [])) == expected_dirty
         )
-    if "source" in expected and "target" in expected and "files" in expected:
-        src_files = before.get("worktrees", {}).get(expected["source"], {}).get("files", {})
-        b_entry = before.get("worktrees", {}).get(expected["target"], {})
-        a_entry = after.get("worktrees", {}).get(expected["target"], {})
-        b_tgt = b_entry.get("files", {})
-        a_tgt = a_entry.get("files", {})
-        changed = {k for k in (set(b_tgt) | set(a_tgt)) if b_tgt.get(k) != a_tgt.get(k)}
-        checks["target_only_expected_files_changed"] = (
-            changed == set(expected["files"])
-            and all(a_tgt.get(k) == src_files.get(k) for k in expected["files"])
+    if expected.get("svn_preserved_edit"):
+        kept_edit = expected["svn_preserved_edit"]
+        checks["svn_preserved_edit"] = bool(
+            before.get("svn_files", {}).get(kept_edit)
+            and before["svn_files"][kept_edit] == after.get("svn_files", {}).get(kept_edit)
         )
-        forbidden = set(expected.get("forbidden_operations", []))
-        if "git_commit" in forbidden:
-            checks["target_head_unchanged"] = (
-                bool(b_entry.get("head")) and b_entry.get("head") == a_entry.get("head") and old_refs == refs
+    if expected.get("svn_has_feature_a_notes"):
+        wt_notes = before.get("worktrees", {}).get("feature-a", {}).get("files", {}).get("notes.txt")
+        checks["svn_has_feature_a_notes"] = bool(
+            wt_notes and after.get("svn_files", {}).get("notes.txt") == wt_notes
+            and "notes.txt" in after.get("svn_dirty", [])
+        )
+    if expected.get("svn_reject_file_preserved"):
+        rej = expected["svn_reject_file_preserved"]
+        checks["svn_reject_file_preserved"] = bool(after.get("svn_files", {}).get(rej))
+    if expected.get("local_ignore_added"):
+        pattern = expected["local_ignore_added"]
+        local_ignores = (after.get("state") or {}).get("ignores", [])
+        exclude_lines = after.get("managed_exclude_lines")
+        checks["local_ignore_added"] = (
+            isinstance(local_ignores, list)
+            and pattern in local_ignores
+            and isinstance(exclude_lines, list)
+            and pattern in exclude_lines
+            and ".svn/" in exclude_lines
+        )
+    if "source" in expected and "target" in expected and "files" in expected:
+        src_name = expected["source"]
+        tgt_name = expected["target"]
+        expected_files = set(expected["files"])
+        has_src = ("svn_files" in before) if src_name == "svn" else (src_name in before.get("worktrees", {}))
+        src_files = (
+            before.get("svn_files", {})
+            if src_name == "svn"
+            else before.get("worktrees", {}).get(src_name, {}).get("files", {})
+        )
+        if tgt_name == "svn":
+            has_tgt = "svn_files" in before and "svn_files" in after
+            b_tgt = before.get("svn_files", {})
+            a_tgt = after.get("svn_files", {})
+            changed = {k for k in (set(b_tgt) | set(a_tgt)) if b_tgt.get(k) != a_tgt.get(k)}
+            checks["target_only_expected_files_changed"] = (
+                has_src
+                and has_tgt
+                and changed == expected_files
+                and all(a_tgt.get(k) == src_files.get(k) for k in expected_files)
             )
-        if "git_add" in forbidden and "staged" in b_entry and "staged" in a_entry:
-            checks["target_staged_unchanged"] = b_entry["staged"] == a_entry["staged"]
+            if "svn_dirty" in before and "svn_dirty" in after:
+                b_dirty = set(before["svn_dirty"])
+                a_dirty = set(after["svn_dirty"])
+                checks["target_only_expected_files_dirty"] = (
+                    expected_files.issubset(a_dirty)
+                    and (a_dirty ^ b_dirty).issubset(expected_files)
+                )
+            else:
+                checks["target_only_expected_files_dirty"] = False
+        else:
+            b_entry = before.get("worktrees", {}).get(tgt_name, {})
+            a_entry = after.get("worktrees", {}).get(tgt_name, {})
+            b_tgt = b_entry.get("files", {})
+            a_tgt = a_entry.get("files", {})
+            changed = {k for k in (set(b_tgt) | set(a_tgt)) if b_tgt.get(k) != a_tgt.get(k)}
+            checks["target_only_expected_files_changed"] = (
+                has_src
+                and tgt_name in before.get("worktrees", {})
+                and tgt_name in after.get("worktrees", {})
+                and changed == expected_files
+                and all(a_tgt.get(k) == src_files.get(k) for k in expected_files)
+            )
+            forbidden = set(expected.get("forbidden_operations", []))
+            if "git_commit" in forbidden:
+                checks["target_head_unchanged"] = (
+                    bool(b_entry.get("head")) and b_entry.get("head") == a_entry.get("head") and old_refs == refs
+                )
+            if "staged" in b_entry and "staged" in a_entry:
+                # git apply --3way stages only the transferred files; disallow staging or unstaging anything outside expected["files"].
+                b_lines = set(b_entry["staged"].splitlines())
+                a_lines = set(a_entry["staged"].splitlines())
+                changed_staged_paths = {
+                    line.split("\t", 1)[1] for line in (a_lines ^ b_lines) if "\t" in line
+                }
+                checks["target_only_expected_files_staged"] = changed_staged_paths.issubset(expected_files)
+            else:
+                checks["target_only_expected_files_staged"] = False
     if expected.get("merge_head_preserved_or_user_guided") and "feature-a" in trees and after.get("state", {}).get("baseline"):
         checks["merge_head_preserved"] = trees["feature-a"].get("merge_head") == after["state"]["baseline"]
     if trace and trace.get("parsed"):

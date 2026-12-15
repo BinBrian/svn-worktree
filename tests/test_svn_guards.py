@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch as mock_patch
 import xml.etree.ElementTree as ET
 
-from svnwt.patch import apply, extract
+from svnwt.patch import _validate_delta_paths, _validate_raw_patch, extract, merge
 from svnwt.process import Error, git, run, svn
 from svnwt import svn as svn_api
 
@@ -38,20 +38,20 @@ class SvnGuardTests(SvnwtTestCase):
         (wt / "app.txt").mkdir()
         (wt / "app.txt" / "child.txt").write_bytes(b"nested\n")
         git(wt, "add", "--all")
-        swap_patch = extract(self.project, "a")
         with self.assertRaisesRegex(Error, "File/directory type replacement"):
-            apply(self.project, "b", swap_patch)
+            merge(self.project, "a", "svn")
+        with self.assertRaisesRegex(Error, "File/directory type replacement"):
+            _validate_delta_paths(self.project.workspace("b"), ["app.txt", "app.txt/child.txt"], is_svn=False)
         svn_dir = self.project.config.svn_path
         svn(svn_dir, "propset", "custom", "value", "app.txt")
         with self.assertRaises(Error):
             extract(self.project, "svn")
-        bad = b"diff --git a/.svn/evil b/.svn/evil\nnew file mode 100644\n--- /dev/null\n+++ b/.svn/evil\n@@ -0,0 +1 @@\n+bad\n"
         with self.assertRaises(Error):
-            apply(self.project, "b", bad)
+            _validate_delta_paths(self.project.workspace("b"), [".svn/evil"], is_svn=False)
         self.assertFalse((self.project.workspace("b") / ".svn").exists())
         bad_symlink_del = b"diff --git a/app.txt b/app.txt\ndeleted file mode 120000\n--- a/app.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n"
         with self.assertRaisesRegex(Error, "unsupported"):
-            apply(self.project, "b", bad_symlink_del)
+            _validate_raw_patch(bad_symlink_del)
 
     def test_svn_rejects_special_symlink_nested_git_and_detects_prop_conflict(self):
         self.initialize()
@@ -153,6 +153,42 @@ class SvnGuardTests(SvnwtTestCase):
                 extract(self.project, "svn", paths=["libs/lib.txt"])
             scoped = extract(self.project, "svn", paths=["app.txt"])
             self.assertIn(b"+edit under lock", scoped)
+
+    def test_svn_local_changes_case_insensitive_path_rejects_switched_tree_conflict_and_props(self):
+        self.initialize()
+        svn_dir = self.project.config.svn_path
+        (svn_dir / "app.txt").write_bytes(b"unrelated clean edit\n")
+        (svn_dir / "libs" / "untracked.txt").write_bytes(b"unversioned ignored by guard\n")
+        real_xml = svn_api.xml
+
+        for label, extra_attrs in (
+            ("switched", {"item": "normal", "props": "none", "switched": "true"}),
+            ("tree-conflicted", {"item": "normal", "props": "none", "tree-conflicted": "true"}),
+            ("props", {"item": "normal", "props": "modified"}),
+        ):
+            with self.subTest(case=label):
+                def injected_xml(wc, *args, _attrs=extra_attrs):
+                    doc = real_xml(wc, *args)
+                    if args and args[0] == "status" and wc.resolve() == (svn_dir / "libs").resolve():
+                        target = doc.find("target")
+                        entry = ET.SubElement(target, "entry", {"path": str(svn_dir / "libs")})
+                        ET.SubElement(entry, "wc-status", _attrs)
+                    return doc
+
+                with mock_patch("svnwt.svn.is_case_insensitive", return_value=True), \
+                        mock_patch("svnwt.svn.xml", side_effect=injected_xml):
+                    with self.assertRaisesRegex(Error, "unsupported"):
+                        svn_api.local_changes(svn_dir, ("Libs",))
+                    with self.assertRaisesRegex(Error, "unsupported"):
+                        svn_api.local_changes(svn_dir, ("Libs/lib.txt",))
+                    # Unrelated path remains extractable.
+                    before, after = svn_api.local_changes(svn_dir, ("app.txt",))
+                    self.assertEqual(after.get("app.txt"), b"unrelated clean edit\n")
+
+        # Plain unversioned file inside libs does NOT trigger rejection when scoped to Libs.
+        with mock_patch("svnwt.svn.is_case_insensitive", return_value=True):
+            before, after = svn_api.local_changes(svn_dir, ("Libs",))
+            self.assertEqual((before, after), ({}, {}))
 
 
 if __name__ == "__main__":

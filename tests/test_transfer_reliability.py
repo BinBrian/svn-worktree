@@ -1,0 +1,287 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from unittest.mock import patch
+
+from svnwt.cli import main
+from svnwt.patch import extract, merge
+from svnwt.process import CommandResult, git, git_capture, svn, svn_capture
+
+try:
+    from tests.support import SvnwtTestCase, snapshot
+except ImportError:
+    from support import SvnwtTestCase, snapshot
+
+
+class TransferReliabilityTests(SvnwtTestCase):
+    def run_merge(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(["-C", str(self.project_root), "merge", *args])
+        return code, json.loads(out.getvalue()), err.getvalue()
+
+    def test_reverse_identity_warning_is_scoped_and_does_not_block(self):
+        wt = self.initialize()
+        other = (self.root / "external").as_uri() + "/branch"
+        svn(self.root, "copy", self.external_url, other, "-m", "create branch")
+        svn(self.svn_path / "libs", "switch", other)
+        (self.svn_path / "libs/lib.txt").write_bytes(b"branch edit\n")
+        (self.svn_path / "app.txt").write_bytes(b"main edit\n")
+        code, main_only, _ = self.run_merge("svn", "a", "--dry-run", "--path", "app.txt")
+        self.assertEqual(code, 0)
+        self.assertNotIn("warnings", main_only)
+        for flags, expected in [(("--dry-run",), "planned"), ((), "applied")]:
+            code, payload, err = self.run_merge("svn", "a", "--path", "libs", *flags)
+            self.assertEqual((code, payload["status"]), (0, expected))
+            self.assertEqual(len(payload["warnings"]), 1)
+            self.assertIn("URL differs", payload["warnings"][0])
+            self.assertIn("'libs'", payload["warnings"][0])
+            self.assertIn(payload["warnings"][0], err)
+            self.assertNotIn(other, payload["warnings"][0])
+        self.assertEqual((wt / "libs/lib.txt").read_bytes(), b"branch edit\n")
+
+    def test_reverse_unverifiable_source_and_git_interrupt(self):
+        wt = self.initialize()
+        (self.svn_path / "app.txt").write_bytes(b"changed\n")
+        before = snapshot(wt)
+        with patch("svnwt.svn.wc_root_info", side_effect=OSError("cannot inspect")):
+            code, result, _ = self.run_merge("svn", "a", "--dry-run")
+        self.assertEqual((code, result["status"]), (0, "planned"))
+        self.assertIn("Cannot verify", result["warnings"][0])
+
+        def interrupt(cwd, *args, **kwargs):
+            if args[0] == "apply":
+                raise KeyboardInterrupt
+            return git_capture(cwd, *args, **kwargs)
+
+        with patch("svnwt.git_apply.git_capture", side_effect=interrupt):
+            code, result, _ = self.run_merge("svn", "a")
+        self.assertEqual((code, result["status"]), (130, "incomplete"))
+        self.assertTrue(result["interrupted"])
+        self.assertEqual(result["groups"][0]["status"], "incomplete")
+        self.assertEqual(snapshot(wt), before)
+
+    def test_svn_scope_preserves_spelling_and_directory_boundaries(self):
+        wt = self.initialize()
+        for folder in ("Src", "SrcExtra"):
+            (self.svn_path / folder).mkdir()
+            (self.svn_path / folder / "Login.py").write_bytes(b"login\n")
+            svn(self.svn_path, "add", folder)
+        with patch("svnwt.svn.is_case_insensitive", return_value=False):
+            self.assertEqual(extract(self.project, "svn", paths=["src"]), b"")
+        with patch("svnwt.svn.is_case_insensitive", return_value=True):
+            raw = extract(self.project, "svn", paths=["src"])
+            self.assertIn(b"Src/Login.py", raw)
+            self.assertNotIn(b"SrcExtra", raw)
+            result = merge(self.project, "svn", "a", paths=["src"])
+        self.assertEqual(result["files"], ["Src/Login.py"])
+        self.assertEqual((wt / "Src/Login.py").read_bytes(), b"login\n")
+        self.assertFalse((wt / "SrcExtra").exists())
+
+    def test_git_scope_uses_one_case_policy_for_guards_diff_and_merge(self):
+        wt = self.initialize()
+        for folder in ("Src", "SrcExtra"):
+            (wt / folder).mkdir()
+            (wt / folder / "Login.py").write_bytes(b"login\n")
+        git(wt, "add", "Src", "SrcExtra")
+        with patch("svnwt.patch.is_case_insensitive", return_value=False):
+            self.assertEqual(extract(self.project, "a", paths=["src"]), b"")
+        with patch("svnwt.patch.is_case_insensitive", return_value=True):
+            raw = extract(self.project, "a", paths=["src"])
+            self.assertIn(b"Src/Login.py", raw)
+            self.assertNotIn(b"SrcExtra", raw)
+            git(wt, "update-index", "--assume-unchanged", "Src/Login.py")
+            code, payload, _ = self.run_merge("a", "svn", "--path", "src")
+            self.assertEqual((code, payload["status"]), (1, "rejected"))
+            self.assertIn("assume-unchanged", payload["reason"])
+            git(wt, "update-index", "--no-assume-unchanged", "Src/Login.py")
+            code, payload, _ = self.run_merge("a", "svn", "--path", "src/login.py")
+        self.assertEqual((code, payload["files"]), (0, ["Src/Login.py"]))
+        self.assertEqual((self.svn_path / "Src/Login.py").read_bytes(), b"login\n")
+        self.assertFalse((self.svn_path / "SrcExtra").exists())
+
+    def test_last_property_removal_and_ancestor_property_conflict_block_writes(self):
+        (self.seed / "dir").mkdir()
+        (self.seed / "dir/a.txt").write_bytes(b"old\n")
+        svn(self.seed, "add", "dir")
+        svn(self.seed, "propset", "sample", "precious", "remove.txt")
+        svn(self.seed, "commit", "-m", "property and directory")
+        wt = self.initialize()
+        (wt / "remove.txt").unlink()
+        (wt / "dir/a.txt").write_bytes(b"edit\n")
+        svn(self.svn_path, "propdel", "sample", "remove.txt")
+        svn(self.seed, "propset", "sample", "theirs", "dir")
+        svn(self.seed, "commit", "-m", "change directory property")
+        svn(self.svn_path, "propset", "sample", "mine", "dir")
+        svn(self.svn_path, "update", "--accept", "postpone", "dir")
+        self.assertIn(b'props="conflicted"', svn(self.svn_path, "status", "--xml", "dir"))
+        before = snapshot(self.svn_path)
+        for path in ("dir/a.txt", "remove.txt"):
+            for flags in ((), ("--dry-run",)):
+                with self.subTest(path=path, flags=flags), patch("svnwt.svn_patch.svn_capture") as run:
+                    code, result, _ = self.run_merge("a", "svn", "--path", path, *flags)
+                    run.assert_not_called()
+                    self.assertEqual((code, result["status"]), (1, "rejected"))
+                    self.assertIn("propert", result["reason"])
+        self.assertEqual(snapshot(self.svn_path), before)
+
+    def test_deletion_needs_preflight_evidence_and_checks_actual_deletions(self):
+        (self.seed / "last").mkdir()
+        for name in ("a", "b"):
+            (self.seed / "last" / name).write_bytes(b"file\n")
+        svn(self.seed, "add", "last")
+        svn(self.seed, "commit", "-m", "two siblings")
+        wt = self.initialize()
+        (wt / "last/a").unlink()
+        for output in (b"", b"U         last/a\n"):
+            with patch("svnwt.svn_patch.svn_capture", return_value=CommandResult(0, output, b"")) as run:
+                code, result, _ = self.run_merge("a", "svn")
+                self.assertEqual((code, result["status"]), (1, "rejected"))
+                self.assertEqual(run.call_count, 1)
+                self.assertIn("--dry-run", run.call_args.args)
+                self.assertIn("last/a", result["reason"])
+
+        def remove_sibling(cwd, *args, **kwargs):
+            result = svn_capture(cwd, *args, **kwargs)
+            if "--dry-run" in args:
+                svn(self.svn_path, "delete", "last/b")
+            return result
+
+        with patch("svnwt.svn_patch.svn_capture", side_effect=remove_sibling):
+            code, result, _ = self.run_merge("a", "svn")
+        self.assertEqual((code, result["status"]), (1, "incomplete"))
+        self.assertIn("Unexpected SVN deletion", result["groups"][0]["reason"])
+        self.assertIn("last", result["reason"])
+        self.assertEqual(result["files"], ["last/a"])
+
+    def test_preview_failure_keeps_completed_and_unrun_groups(self):
+        wt = self.initialize()
+        for path in ("app.txt", "fixed/lib.txt", "libs/lib.txt"):
+            (wt / path).write_bytes(b"from git\n")
+        responses = [CommandResult(0, b"U         app.txt\n", b""),
+                     CommandResult(1, b"Skipped 'lib.txt'\n", b"svn: failed\n")]
+        with patch("svnwt.svn_patch.svn_capture", side_effect=responses):
+            code, result, _ = self.run_merge("a", "svn", "--dry-run")
+        self.assertEqual((code, result["status"]), (1, "incomplete"))
+        self.assertEqual([g["status"] for g in result["groups"]], ["applied", "incomplete", "not_run"])
+        self.assertEqual(result["skipped"][0]["path"], "fixed/lib.txt")
+        self.assertIn("svn: failed", result["reason"])
+
+    def test_previous_reject_file_is_not_current_evidence(self):
+        wt = self.initialize()
+        (wt / "app.txt").write_bytes(b"changed\n")
+        old = self.svn_path / "app.txt.2.svnpatch.rej"
+        old.write_bytes(b"old\n")
+        with patch("svnwt.svn_patch.svn_capture", return_value=CommandResult(0, b"C         app.txt\n", b"")):
+            code, result, _ = self.run_merge("a", "svn")
+        self.assertEqual((code, result["status"]), (1, "incomplete"))
+        self.assertEqual(result["rejected"], ["app.txt"])
+        self.assertEqual(result["reject_files"], [])
+        self.assertIn("unconfirmed", result["reason"])
+        self.assertEqual(old.read_bytes(), b"old\n")
+
+    def test_nested_external_selection_and_reverse_delivery(self):
+        external = self.root / "external-seed"
+        nested_url = (self.root / "external").as_uri() + "/nested"
+        svn(self.root, "copy", self.external_url, nested_url, "-m", "create nested source")
+        svn(external, "update")
+        svn(external, "propset", "svn:externals", f"{nested_url} Nested\n", ".")
+        svn(external, "commit", "-m", "nested definition")
+        wt = self.initialize()
+        nested = "libs/Nested/lib.txt"
+        (self.svn_path / nested).write_bytes(b"nested edit\n")
+        (self.svn_path / "libs/lib.txt").write_bytes(b"parent edit\n")
+        with patch("svnwt.svn.is_case_insensitive", return_value=True):
+            result = merge(self.project, "svn", "a", paths=["LIBS/nested"])
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["files"], [nested])
+        self.assertNotIn("warnings", result)
+        self.assertEqual((wt / nested).read_bytes(), b"nested edit\n")
+        self.assertEqual((wt / "libs/lib.txt").read_bytes(), b"lib v1\n")
+        svn(self.svn_path / "libs/Nested", "revert", "lib.txt")
+        back = merge(self.project, "a", "svn")
+        self.assertEqual(back["status"], "applied")
+        self.assertEqual([g["path"] for g in back["groups"]], ["libs/Nested"])
+        self.assertEqual((self.svn_path / "libs/lib.txt").read_bytes(), b"parent edit\n")
+        self.assertEqual((self.svn_path / nested).read_bytes(), b"nested edit\n")
+
+    def test_partial_svn_evidence_never_implies_success(self):
+        wt = self.initialize()
+        (wt / "app.txt").write_bytes(b"change\n")
+        for evidence in (b">         rejected hunk @@ -1,1 +1,1 @@\n", b"  Text conflicts: 1\n",
+                         b"U         app.txt\n  Property conflicts: 1\n",
+                         b"U         app.txt\n  Tree conflicts: 1\n",
+                         b"Skipped unknown target\n", b"  Skipped paths: 2\n", b""):
+            with self.subTest(evidence=evidence), patch(
+                "svnwt.svn_patch.svn_capture", return_value=CommandResult(0, evidence, b"")
+            ):
+                code, result, err = self.run_merge("a", "svn", "--dry-run")
+                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(code, 1)
+                self.assertTrue(result["groups"][0]["reason"])
+                self.assertNotIn("0 rejected", err)
+                self.assertNotIn("0 skipped", err)
+
+    def test_interrupt_preserves_completed_current_and_pending_groups(self):
+        wt = self.initialize()
+        for path in ("app.txt", "fixed/lib.txt", "libs/lib.txt"):
+            (wt / path).write_bytes(b"changed\n")
+
+        def interrupt(cwd, *args, **kwargs):
+            if cwd.name == "fixed":
+                raise KeyboardInterrupt
+            return svn_capture(cwd, *args, **kwargs)
+
+        with patch("svnwt.svn_patch.svn_capture", side_effect=interrupt):
+            code, result, _ = self.run_merge("a", "svn")
+        self.assertEqual((code, result["status"]), (130, "incomplete"))
+        self.assertEqual([(g["path"], g["status"]) for g in result["groups"]],
+                         [(".", "applied"), ("fixed", "incomplete"), ("libs", "not_run")])
+        self.assertEqual((self.svn_path / "app.txt").read_bytes(), b"changed\n")
+        self.assertEqual((self.svn_path / "libs/lib.txt").read_bytes(), b"lib v1\n")
+
+    def test_refresh_failure_and_conflict_with_execution_error(self):
+        wt = self.initialize()
+        (self.svn_path / "app.txt").write_bytes(b"svn\n")
+        (wt / "remove.txt").write_bytes(b"unrelated\n")
+        before = snapshot(wt)
+        with patch("svnwt.git_apply.git_capture", return_value=CommandResult(128, b"", b"fatal: index locked")) as run:
+            code, result, _ = self.run_merge("svn", "a")
+        self.assertEqual((code, result["status"]), (1, "rejected"))
+        self.assertIn("index locked", result["reason"])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(snapshot(wt), before)
+        (wt / "app.txt").write_bytes(b"git\n")
+        git(wt, "add", "app.txt")
+
+        def mixed(cwd, *args, **kwargs):
+            result = git_capture(cwd, *args, **kwargs)
+            if args[0] == "apply":
+                return CommandResult(1, b"error: write failed\n", result.stderr + b"\nconflict details\n")
+            return result
+
+        with patch("svnwt.git_apply.git_capture", side_effect=mixed):
+            code, result, _ = self.run_merge("svn", "a")
+        self.assertEqual((code, result["status"]), (1, "incomplete"))
+        self.assertIn("write failed", result["reason"])
+        self.assertIn("conflict details", result["reason"])
+        self.assertEqual(result["conflicts"], [{"path": "app.txt", "type": "content"}])
+        self.assertIn(b"app.txt", git(wt, "ls-files", "-u"))
+        self.assertEqual((wt / "remove.txt").read_bytes(), b"unrelated\n")
+
+    def test_native_index_lock_aborts_before_git_apply(self):
+        wt = self.initialize()
+        (self.svn_path / "app.txt").write_bytes(b"from svn\n")
+        index = self.project._git_path(wt, "index")
+        original = index.read_bytes()
+        os.utime(wt / "app.txt", (1600000000, 1600000000))
+        lock = index.with_name("index.lock")
+        with lock.open("xb"):
+            with patch("svnwt.git_apply.git_capture", wraps=git_capture) as calls:
+                code, result, _ = self.run_merge("svn", "a")
+        self.assertEqual((code, result["status"]), (1, "rejected"))
+        self.assertIn("index.lock", result["reason"])
+        self.assertEqual([c.args[1] for c in calls.call_args_list], ["update-index"])
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual((wt / "app.txt").read_bytes(), b"first\nsecond\nthird\n")

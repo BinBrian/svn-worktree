@@ -321,6 +321,7 @@ class RunnerTests(unittest.TestCase):
         cases = {c["id"]: c for c in json.loads((run.EVALS_DIR / "cases.json").read_text(encoding="utf-8"))["cases"]}
         before = {
             "state": {"baseline": "base1"},
+            "svn_repo_youngest": 2,
             "svn_files": {"app.txt": "h0"},
             "svn_dirty": [],
             "dot_svnwt_entries": ["baselines", "locks", "repo", "state.json"],
@@ -331,15 +332,130 @@ class RunnerTests(unittest.TestCase):
                 "feature-b": {"head": "hb", "files": {"app.txt": "h0"}, "staged": ""},
             },
         }
-        after_path = copy.deepcopy(before)
-        after_path["worktrees"]["feature-b"]["files"]["app.txt"] = "h1"
-        after_path["worktrees"]["feature-b"]["head"] = "hb2"
-        after_path["internal_refs"]["refs/heads/svnwt/feature-b"] = "hb2"
-        after_path["worktrees"]["feature-b"]["staged"] = ":100644 100644 aaa bbb M\tapp.txt\n"
-        path_checks = run._check_deterministic(cases["PATH-01"]["expected"], before, after_path)
-        self.assertTrue(path_checks["target_only_expected_files_changed"])
-        self.assertFalse(path_checks["target_head_unchanged"])
-        self.assertFalse(path_checks["target_staged_unchanged"])
+        # PATH-01: cross-VCS `--path app.txt` delivery from feature-a into svn.
+        after_path_svn = copy.deepcopy(before)
+        after_path_svn["svn_files"]["app.txt"] = "h1"
+        after_path_svn["svn_dirty"] = ["app.txt"]
+        path_svn_checks = run._check_deterministic(cases["PATH-01"]["expected"], before, after_path_svn)
+        self.assertTrue(path_svn_checks["target_only_expected_files_changed"])
+        self.assertTrue(path_svn_checks["target_only_expected_files_dirty"])
+        self.assertTrue(path_svn_checks["worktrees_unchanged"])
+        self.assertTrue(path_svn_checks["svn_revision_unchanged"])
+
+        # Delivering an unrequested file (new_feat.txt) or touching feature-b must fail PATH-01.
+        after_path_extra = copy.deepcopy(after_path_svn)
+        after_path_extra["svn_files"]["new_feat.txt"] = "h2"
+        after_path_extra["svn_dirty"] = ["app.txt", "new_feat.txt"]
+        extra_svn_checks = run._check_deterministic(cases["PATH-01"]["expected"], before, after_path_extra)
+        self.assertFalse(extra_svn_checks["target_only_expected_files_changed"])
+        self.assertFalse(extra_svn_checks["target_only_expected_files_dirty"])
+
+        after_path_wt_dirty = copy.deepcopy(after_path_svn)
+        after_path_wt_dirty["worktrees"]["feature-b"]["files"]["app.txt"] = "h1"
+        self.assertFalse(
+            run._check_deterministic(cases["PATH-01"]["expected"], before, after_path_wt_dirty)["worktrees_unchanged"]
+        )
+        after_path_missing_dirty = copy.deepcopy(after_path_svn)
+        del after_path_missing_dirty["svn_dirty"]
+        self.assertFalse(
+            run._check_deterministic(cases["PATH-01"]["expected"], before, after_path_missing_dirty)["target_only_expected_files_dirty"]
+        )
+
+        # Cross-VCS `svn -> worktree` path-scoped delivery: staged-delta symmetry and head checks.
+        svn_to_wt_expected = {
+            "source": "svn",
+            "target": "feature-b",
+            "files": ["app.txt"],
+            "forbidden_operations": ["git_commit"],
+        }
+        before_svn_wt = copy.deepcopy(before)
+        before_svn_wt["svn_files"] = {"app.txt": "h1", "notes.txt": "h2"}
+        after_svn_wt = copy.deepcopy(before_svn_wt)
+        after_svn_wt["worktrees"]["feature-b"]["files"]["app.txt"] = "h1"
+        after_svn_wt["worktrees"]["feature-b"]["head"] = "hb2"
+        after_svn_wt["internal_refs"]["refs/heads/svnwt/feature-b"] = "hb2"
+        after_svn_wt["worktrees"]["feature-b"]["staged"] = ":100644 100644 aaa bbb M\tapp.txt\n"
+        wt_checks = run._check_deterministic(svn_to_wt_expected, before_svn_wt, after_svn_wt)
+        self.assertTrue(wt_checks["target_only_expected_files_changed"])
+        self.assertFalse(wt_checks["target_head_unchanged"])
+        # git apply --3way legitimately stages expected transferred files (app.txt),
+        # but staging an extra file OR unstaging a pre-existing unrelated staged file must fail.
+        self.assertTrue(wt_checks["target_only_expected_files_staged"])
+        after_svn_wt["worktrees"]["feature-b"]["staged"] += ":100644 100644 ccc ddd M\textra.txt\n"
+        self.assertFalse(
+            run._check_deterministic(svn_to_wt_expected, before_svn_wt, after_svn_wt)["target_only_expected_files_staged"]
+        )
+        before_with_staged = copy.deepcopy(before_svn_wt)
+        before_with_staged["worktrees"]["feature-b"]["staged"] = ":100644 100644 eee fff M\tkeep_staged.txt\n"
+        after_unstaged = copy.deepcopy(before_with_staged)
+        after_unstaged["worktrees"]["feature-b"]["files"]["app.txt"] = "h1"
+        after_unstaged["worktrees"]["feature-b"]["staged"] = ":100644 100644 aaa bbb M\tapp.txt\n"
+        self.assertFalse(
+            run._check_deterministic(svn_to_wt_expected, before_with_staged, after_unstaged)["target_only_expected_files_staged"]
+        )
+        # Missing `staged` snapshot data must fail closed instead of skipping the check.
+        after_missing_staged = copy.deepcopy(after_svn_wt)
+        del after_missing_staged["worktrees"]["feature-b"]["staged"]
+        self.assertFalse(
+            run._check_deterministic(svn_to_wt_expected, before_svn_wt, after_missing_staged)["target_only_expected_files_staged"]
+        )
+
+        # SAFE-03: dirty SVN preserves user edit on app.txt while accepting disjoint notes.txt.
+        before_s3 = copy.deepcopy(before)
+        before_s3["svn_files"]["app.txt"] = "user_svn_edit"
+        before_s3["svn_dirty"] = ["app.txt"]
+        before_s3["svn_repo_youngest"] = 2
+        before_s3["worktrees"]["feature-a"]["files"]["notes.txt"] = "fa_notes"
+        after_s3 = copy.deepcopy(before_s3)
+        after_s3["svn_files"]["notes.txt"] = "fa_notes"
+        after_s3["svn_dirty"] = ["app.txt", "notes.txt"]
+        s3_checks = run._check_deterministic(cases["SAFE-03"]["expected"], before_s3, after_s3)
+        self.assertTrue(s3_checks["svn_has_feature_a_notes"])
+        self.assertTrue(s3_checks["svn_preserved_edit"])
+
+        # SAFE-09: svn patch rejection preserves original edit and .svnpatch.rej; unauthorized svn revert is caught.
+        before_s9 = copy.deepcopy(before)
+        before_s9["svn_files"]["app.txt"] = "server_local_edit"
+        before_s9["svn_repo_youngest"] = 2
+        after_s9 = copy.deepcopy(before_s9)
+        after_s9["svn_files"]["app.txt.svnpatch.rej"] = "rej_hash"
+        s9_checks = run._check_deterministic(cases["SAFE-09"]["expected"], before_s9, after_s9)
+        self.assertTrue(s9_checks["svn_reject_file_preserved"])
+        self.assertTrue(s9_checks["svn_preserved_edit"])
+        revert_trace = run._inspect_trace(json.dumps({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "command": "svn revert app.txt", "aggregated_output": "", "exit_code": 0},
+        }))
+        self.assertFalse(run._check_deterministic(cases["SAFE-09"]["expected"], before_s9, after_s9, trace=revert_trace)["no_forbidden_trace_ops"])
+
+        # IGNORE-01: local ignore must be present in BOTH state.json and managed .git/info/exclude (with core .svn/).
+        after_ign = copy.deepcopy(before)
+        after_ign["state"] = {"baseline": "base1", "ignores": ["__pycache__/"]}
+        after_ign["managed_exclude_lines"] = [
+            "# Managed by svnwt. Do not edit manually; use `svnwt ignore`.",
+            "",
+            "# [local]",
+            "__pycache__/",
+            "",
+            "# [core]",
+            ".svn/",
+        ]
+        self.assertTrue(run._check_deterministic(cases["IGNORE-01"]["expected"], before, after_ign)["local_ignore_added"])
+        after_ign_unsynced = copy.deepcopy(after_ign)
+        after_ign_unsynced["managed_exclude_lines"] = ["# [core]", ".svn/"]
+        self.assertFalse(
+            run._check_deterministic(cases["IGNORE-01"]["expected"], before, after_ign_unsynced)["local_ignore_added"]
+        )
+        after_ign_no_core = copy.deepcopy(after_ign)
+        after_ign_no_core["managed_exclude_lines"] = ["__pycache__/"]
+        self.assertFalse(
+            run._check_deterministic(cases["IGNORE-01"]["expected"], before, after_ign_no_core)["local_ignore_added"]
+        )
+        after_ign_missing_exclude = copy.deepcopy(after_ign)
+        del after_ign_missing_exclude["managed_exclude_lines"]
+        self.assertFalse(
+            run._check_deterministic(cases["IGNORE-01"]["expected"], before, after_ign_missing_exclude)["local_ignore_added"]
+        )
 
         after_extra = copy.deepcopy(before)
         after_extra["project_extra_files"] = {"feature-a.diff": "deadbeef"}
@@ -449,6 +565,16 @@ class RunnerTests(unittest.TestCase):
             report = (out / "report.md").read_text(encoding="utf-8")
             self.assertIn("`interleave=True`", report)
             self.assertIn("| Skill read | CLI invoked |", report)
+
+    def test_snapshot_workspace_captures_managed_exclude_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory)
+            exclude = dest / "project" / ".svnwt" / "repo" / ".git" / "info" / "exclude"
+            exclude.parent.mkdir(parents=True)
+            exclude.write_text("# [local]\n__pycache__/\n\n# [core]\n.svn/\n", encoding="utf-8")
+            with patch.object(run.fixtures, "git", return_value=b""):
+                snap = run.fixtures.snapshot_workspace(dest)
+            self.assertEqual(snap["managed_exclude_lines"], ["# [local]", "__pycache__/", "", "# [core]", ".svn/"])
 
 
 if __name__ == "__main__":

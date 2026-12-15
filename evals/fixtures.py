@@ -273,16 +273,44 @@ def _build_standalone_svn_repo(dest):
     svn(wc, "update")
 
 
+def _build_svn_merge_conflict(dest):
+    _, _, _, project_root, svn_dir = _setup_svn_repos(dest)
+    project = _init_project(project_root, svn_dir)
+    project.create("feature-a")
+    wt_a = project.workspace("feature-a")
+    (wt_a / "app.txt").write_bytes(b"line 1\nfeature-a conflict\nline 3\n")
+    git(wt_a, "add", "app.txt")
+    git(wt_a, "commit", "-m", "conflicting edit in feature-a")
+    (svn_dir / "app.txt").write_bytes(b"line 1\nserver local conflict\nline 3\n")
+
+
+def _build_switched_external(dest):
+    _, _, _, project_root, svn_dir = _setup_svn_repos(dest)
+    project = _init_project(project_root, svn_dir)
+    project.create("feature-a")
+    wt_a = project.workspace("feature-a")
+    (wt_a / "libs" / "lib.txt").write_bytes(b"feature-a lib edit\n")
+    git(wt_a, "add", "libs/lib.txt")
+    git(wt_a, "commit", "-m", "edit external lib in feature-a")
+    ext_repo = dest / "svn-external"
+    ext_url = ext_repo.as_uri() + "/trunk"
+    other_ext = ext_repo.as_uri() + "/other-branch"
+    svn(dest, "copy", ext_url, other_ext, "-m", "branch external")
+    svn(svn_dir / "libs", "switch", other_ext)
+
+
 FIXTURES = {
     "uninitialized": ("Existing native SVN working copy (server/), svnwt not yet initialized", _build_uninitialized),
     "initialized": ("Initialized svnwt project with no worktrees", _build_initialized),
     "multiple_worktrees": ("Initialized project with clean feature-a and feature-b worktrees", _build_multiple_worktrees),
     "feature_with_changes": ("feature-a has committed edit + new file; clean feature-b and server", _build_feature_with_changes),
     "dirty_worktree": ("feature-a has uncommitted edit and untracked file", _build_dirty_worktree),
-    "dirty_svn": ("Native server/ has uncommitted user edit; feature-a has committed change", _build_dirty_svn),
+    "dirty_svn": ("Native server/ has uncommitted user edit; feature-a has disjoint committed change", _build_dirty_svn),
     "untracked_svn": ("Native server/ has only an unrelated untracked file; feature-a has committed changes", _build_untracked_svn),
     "outdated_baseline": ("feature-a at r2, .svnwt baseline synced at r3, remote SVN at r4", _build_outdated_baseline),
     "merge_conflict": ("feature-a and synced baseline both modified app.txt conflictingly", _build_merge_conflict),
+    "svn_merge_conflict": ("feature-a and native server/ both modified app.txt conflictingly", _build_svn_merge_conflict),
+    "switched_external": ("server/libs external switched to another branch; feature-a edited libs/lib.txt", _build_switched_external),
     "diverged_worktree": ("feature-a history diverged from recorded baseline (orphan commit)", _build_diverged_worktree),
     "incomplete_init": (".svnwt/repo exists without state.json (interrupted initialization)", _build_incomplete_init),
     "pure_git_repo": ("Standalone Git repository with no SVN and no .svnwt (negative control)", _build_pure_git_repo),
@@ -396,6 +424,23 @@ def snapshot_workspace(dest):
                 ).decode("utf-8", "replace")
             except Error as exc:
                 result["internal_repo_git_status_error"] = str(exc)
+            exclude_file = meta / "repo" / ".git" / "info" / "exclude"
+            try:
+                if (
+                    not is_link(meta)
+                    and not is_link(meta / "repo")
+                    and not is_link(meta / "repo" / ".git")
+                    and not is_link(meta / "repo" / ".git" / "info")
+                    and not is_link(exclude_file)
+                    and exclude_file.is_file()
+                ):
+                    result["managed_exclude_lines"] = exclude_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines()
+                else:
+                    result["managed_exclude_lines"] = []
+            except OSError as exc:
+                result["managed_exclude_error"] = str(exc)
         if (meta / "repo" / ".svn").is_dir():
             try:
                 result["internal_repo_svn_dirty"] = _internal_repo_svn_dirty(meta / "repo")

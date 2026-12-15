@@ -1,7 +1,10 @@
 import argparse
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
+import re
+import shlex
 import sys
 
 from . import __version__
@@ -9,7 +12,30 @@ from .config import Config, _resolve_abs, is_link, meta_dir, project_path, state
 from .process import Error, git, write_progress
 from .project import Project, phase
 from . import patch
+from .transfer import Transfer, record_release_failure
 from . import svn as svn_api
+
+EXIT_CONFLICT = 3
+_SAFE_CLI_TOKEN = re.compile(r"[A-Za-z0-9_./:=-]+")
+
+
+def _quote_cli_arg(value):
+    token = str(value)
+    if token and _SAFE_CLI_TOKEN.fullmatch(token):
+        return token
+    if os.name == "nt":
+        # PowerShell literal single-quoted string: no $var or backtick expansion; only single quotes double.
+        return "'" + token.replace("'", "''") + "'"
+    return shlex.quote(token)
+
+
+def _cli_prefix(project_arg):
+    if not project_arg:
+        return "svnwt"
+    quoted = _quote_cli_arg(project_arg)
+    if str(project_arg).startswith("-"):
+        return f"svnwt -C={quoted}"
+    return f"svnwt -C {quoted}"
 
 
 def parser():
@@ -39,23 +65,37 @@ def parser():
 
     for name, help_text in (
         ("create", "Create a new Git worktree from the current baseline"),
-        ("update", "Merge the latest baseline into a clean worktree"),
+        ("update", "Merge the latest baseline into a clean worktree, or continue/abort a conflicted baseline update"),
         ("remove", "Remove a clean worktree directory while preserving its Git branch history"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("name", help="Target worktree name")
         if name == "update":
             command.add_argument("--sync", action="store_true", help="Sync internal baseline from remote SVN before updating the worktree")
+            mode_group = command.add_mutually_exclusive_group()
+            mode_group.add_argument("--continue", dest="continue_update", action="store_true", help="Complete a resolved baseline merge and advance the worktree base")
+            mode_group.add_argument("--abort", dest="abort_update", action="store_true", help="Abort an in-progress baseline merge and restore the worktree")
+
+    ignore_cmd = commands.add_parser("ignore", help="Inspect or manage explicit local Git exclude rules shared across worktrees")
+    ignore_sub = ignore_cmd.add_subparsers(dest="ignore_action", required=True, metavar="ACTION")
+    ignore_sub.add_parser("list", help="List core and local ignore patterns")
+    ignore_add_cmd = ignore_sub.add_parser("add", help="Add one or more local ignore patterns")
+    ignore_add_cmd.add_argument("patterns", nargs="+", metavar="PATTERN", help="Git exclude pattern(s) to add")
+    ignore_rm_cmd = ignore_sub.add_parser("remove", help="Remove one or more local ignore patterns")
+    ignore_rm_cmd.add_argument("patterns", nargs="+", metavar="PATTERN", help="Local pattern(s) to remove")
 
     for name, help_text in (
         ("diff", "Extract a text-only unified diff from svn or a worktree"),
-        ("merge", "Transfer text-only changes between svn and worktrees after preflight checks"),
+        ("merge", "Transfer text-only changes across the SVN/Git boundary (worktree <-> svn) using native svn patch / git apply --3way"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("source", help="Source workspace name ('svn' or a worktree name)")
         if name == "merge":
-            command.add_argument("target", help="Target workspace name ('svn' or a worktree name)")
-            command.add_argument("--dry-run", action="store_true", help="Run preflight checks without writing files")
+            command.add_argument("target", help="Target workspace name ('svn' or a worktree name; one side must be 'svn')")
+            command.add_argument(
+                "--dry-run", action="store_true",
+                help="Preview without writing. SVN rejects or skips exit 1. A Git plan does not predict conflicts.",
+            )
         command.add_argument("--path", action="append", default=[], help="Filter by path relative to the source workspace root (repeatable)")
         command.add_argument("--base", help="Explicit Git diff base commit for a worktree")
     return cli
@@ -81,8 +121,6 @@ def _init_project(args):
         if args.worktrees is not None and project_path(root, args.worktrees) != project.config.worktrees:
             raise Error(f"Project is already initialized with worktrees '{project.config.worktrees_rel}'")
         return project, False
-    # A concurrent init may still be checking out repo. Only decide whether
-    # that checkout was interrupted under the project lock for a valid init.
     if args.svn_path is None and (meta / "repo").exists():
         raise Error("Incomplete initialization: preserve .svnwt/repo for inspection")
     for ancestor in (root, *root.parents):
@@ -105,15 +143,20 @@ def execute(args):
     else:
         project = Project.open(Config.discover_root() if args.project is None else _project_dir(args.project))
         create_meta = False
-    with ExitStack() as stack:
-        if command in {"init", "sync", "create", "update", "remove", "doctor"}:
+    stack = ExitStack()
+    result = None
+    try:
+        if command == "update" and args.sync and (args.continue_update or args.abort_update):
+            raise Error("--sync cannot be combined with --continue or --abort")
+        if command in {"init", "sync", "create", "update", "remove", "doctor"} or (
+            command == "ignore" and args.ignore_action in {"add", "remove"}
+        ):
             stack.enter_context(project.lock(create_meta=create_meta))
         if command in {"update", "remove"}:
             project.workspace(args.name)
             stack.enter_context(project.workspace_lock(args.name))
         elif command == "merge" and not args.dry_run:
-            if args.source == args.target:
-                raise Error("Source and target must differ")
+            patch._validate_merge_pair(args.source, args.target)
             project.workspace(args.source)
             project.workspace(args.target)
             for workspace_name in sorted({args.source, args.target}):
@@ -121,7 +164,7 @@ def execute(args):
         stack.enter_context(phase(f"Run {command}"))
         if command == "init":
             baseline = project.initialize()
-            return {
+            result = {
                 "baseline": baseline,
                 "svn": {
                     "path": project.config.svn_rel,
@@ -130,17 +173,36 @@ def execute(args):
                 },
                 "worktrees_dir": project.config.worktrees_rel,
             }
-        if command == "sync":
-            return {"baseline": project.sync()}
-        if command == "doctor":
-            return project.doctor()
-        if command == "update":
-            project.update(args.name, sync=args.sync)
-            return {"workspace": args.name, "operation": command}
-        if command in {"create", "remove"}:
-            getattr(project, command)(args.name)
-            return {"workspace": args.name, "operation": command}
-        if command == "status":
+        elif command == "sync":
+            result = {"baseline": project.sync()}
+        elif command == "doctor":
+            result = project.doctor()
+        elif command == "ignore":
+            if args.ignore_action == "list":
+                result = project.ignore_list()
+            elif args.ignore_action == "add":
+                result = project.ignore_add(args.patterns)
+            elif args.ignore_action == "remove":
+                result = project.ignore_remove(args.patterns)
+            else:
+                raise Error("Unknown ignore action")
+        elif command == "update":
+            if args.continue_update:
+                base = project.update_continue(args.name)
+                result = {"workspace": args.name, "operation": "update", "action": "continue", "base": base}
+            elif args.abort_update:
+                base = project.update_abort(args.name)
+                result = {"workspace": args.name, "operation": "update", "action": "abort", "base": base}
+            else:
+                project.update(args.name, sync=args.sync, cli_prefix=_cli_prefix(getattr(args, "project", None)))
+                result = {"workspace": args.name, "operation": command}
+        elif command == "create":
+            project.create(args.name)
+            result = {"workspace": args.name, "operation": command}
+        elif command == "remove":
+            project.remove(args.name)
+            result = {"workspace": args.name, "operation": command}
+        elif command == "status":
             state = project.state()
             worktrees = {}
             for name, entry in state["worktrees"].items():
@@ -154,36 +216,132 @@ def execute(args):
                     "base": base,
                     "status": git(wt_path, "status", "--short", no_optional_locks=True).decode("utf-8", "replace"),
                 }
-            return {
+            result = {
                 "baseline": state["baseline"],
                 "svn": sorted(svn_api.dirty_paths(project.config.svn_path)),
                 "worktrees": worktrees,
             }
-        # Recheck both workspaces after waiting for any concurrent writers.
-        project.state()
-        if command == "merge":
-            if args.source == args.target:
-                raise Error("Source and target must differ")
-            project.workspace(args.target)
-        data = patch.extract(project, args.source, args.path, args.base)
-        if command == "diff":
-            sys.stdout.buffer.write(data)
-            return None
-        if command == "merge":
-            return patch.apply(project, args.target, data, args.dry_run)
-        raise Error("Unknown command")
+        else:
+            project.state()
+            if command == "diff":
+                data = patch.extract(project, args.source, args.path, args.base)
+                sys.stdout.buffer.write(data)
+                result = None
+            elif command == "merge":
+                patch._validate_merge_pair(args.source, args.target)
+                project.workspace(args.target)
+                result = patch.merge(project, args.source, args.target, paths=args.path, base=args.base, dry_run=args.dry_run)
+            else:
+                raise Error("Unknown command")
+    except BaseException:
+        try:
+            stack.close()
+        except OSError:
+            pass
+        raise
+    try:
+        stack.close()
+    except (Exception, KeyboardInterrupt) as exc:
+        if command == "merge" and isinstance(result, dict):
+            return record_release_failure(result, exc)
+        raise
+    return result
+
+
+def exit_code_for_result(command, result):
+    if command != "merge" or not isinstance(result, dict):
+        return 0
+    status = result.get("status")
+    if result.get("interrupted"):
+        return 130
+    if status == "applied" or (result.get("dry_run") and status == "planned"):
+        return 0
+    if status == "conflicted":
+        return EXIT_CONFLICT
+    return 1
+
+
+def _report_merge_summary(args, result, code):
+    status = result.get("status")
+    if code == 130:
+        write_progress("svnwt: interrupted; inspect JSON groups and target before retrying\n")
+        return
+    if code == EXIT_CONFLICT:
+        write_progress(
+            f"svnwt: merge completed with {len(result.get('conflicts', []))} native Git conflict(s); "
+            f"resolve using native git tools\n"
+        )
+        return
+    if result.get("dry_run"):
+        if status == "rejected":
+            write_progress("svnwt: merge dry-run rejected; see JSON output for details\n")
+        elif status == "incomplete":
+            write_progress("svnwt: merge dry-run incomplete; inspect JSON reason, groups and known paths\n")
+        return
+    if status == "rejected":
+        write_progress("svnwt: merge rejected; see JSON output for details\n")
+    elif status == "incomplete":
+        rejected = result.get("rejected") or []
+        reject_files = result.get("reject_files") or []
+        skipped = result.get("skipped") or []
+        parts = []
+        if rejected:
+            parts.append(f"rejected={', '.join(rejected)}")
+        if reject_files:
+            parts.append(f"reject_files={', '.join(reject_files)}")
+        if skipped:
+            skipped_paths = [item["path"] if isinstance(item, dict) else str(item) for item in skipped]
+            parts.append(f"skipped={', '.join(skipped_paths)}")
+        if parts:
+            write_progress(f"svnwt: merge incomplete ({'; '.join(parts)})\n")
+        else:
+            write_progress("svnwt: merge incomplete; see command output above and JSON output for details\n")
+        if skipped:
+            cmd = [_cli_prefix(getattr(args, "project", None)), "diff", _quote_cli_arg(args.source)]
+            if getattr(args, "base", None):
+                base_arg = str(args.base)
+                if base_arg.startswith("-"):
+                    cmd.append(f"--base={_quote_cli_arg(base_arg)}")
+                else:
+                    cmd.extend(["--base", _quote_cli_arg(base_arg)])
+            for item in skipped:
+                skipped_path = item["path"] if isinstance(item, dict) else str(item)
+                cmd.append(f"--path={_quote_cli_arg(skipped_path)}")
+            write_progress(
+                f"svnwt: retrieve original patch for skipped path(s) with: {' '.join(cmd)}\n"
+            )
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
         result = execute(args)
-        if result is not None:
+    except (Error, OSError, ValueError, KeyboardInterrupt) as exc:
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        message = "interrupted; check git status / svn status before retrying" if interrupted else (
+            getattr(exc, "summary", None) or str(exc)
+        )
+        if args.command == "merge":
+            transfer = Transfer(args.source, args.target, args.dry_run, [])
+            transfer.fail(exc if interrupted else message)
+            payload = transfer.result()
+            try:
+                print(json.dumps(payload, ensure_ascii=True, indent=2))
+            except (OSError, ValueError):
+                pass
+        write_progress(f"svnwt: {message}\n")
+        return 130 if interrupted else 1
+
+    if result is not None:
+        try:
             print(json.dumps(result, ensure_ascii=True, indent=2))
-        return 0
-    except (Error, OSError, ValueError) as exc:
-        write_progress(f"svnwt: {getattr(exc, 'summary', None) or str(exc)}\n")
-        return 1
-    except KeyboardInterrupt:
-        write_progress("svnwt: interrupted; check git status / svn status before retrying\n")
-        return 130
+        except (OSError, ValueError) as exc:
+            write_progress(
+                f"svnwt: command finished but failed to write JSON output ({exc}); "
+                f"inspect workspace state before retrying\n"
+            )
+            return 1
+    code = exit_code_for_result(args.command, result)
+    if args.command == "merge" and isinstance(result, dict):
+        _report_merge_summary(args, result, code)
+    return code

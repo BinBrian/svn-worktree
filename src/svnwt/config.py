@@ -6,7 +6,7 @@ import stat
 from .process import Error
 
 _MOUNT_POINT_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-STATE_SCHEMA = 3
+STATE_SCHEMA = 4
 
 
 def is_relative_to(path, other):
