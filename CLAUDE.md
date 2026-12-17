@@ -15,20 +15,20 @@
 | 改动场景 | 必读文档 |
 | --- | --- |
 | 架构原则、目录边界、首版范围与验证方式 | `docs/architecture.md` |
-| `init` / `sync` / `create` / `update` / `remove` / `status` / `doctor` 与 `state.json` | `docs/subsystems/baseline-worktree.md` |
-| `diff` / `merge`、Patch 预检与落盘、输出格式 | `docs/subsystems/patch-exchange.md` |
+| `init` / `sync` / `create` / `update` / `remove` / `ignore` / `status` / `doctor` 与 `state.json` | `docs/subsystems/baseline-worktree.md` |
+| `diff` / `merge`、原生补丁传递与结果格式 | `docs/subsystems/patch-exchange.md` |
 | 锁顺序、原子写入、并发与异常恢复 | `docs/subsystems/concurrency.md` |
-| 路径别名、SVN 边界、Git 隔离、隐藏脏状态等已固化防护 | `docs/defensive-patterns.md` |
-| 下一阶段架构原则演进（差异传递原则）与待实施规划 | `docs/TODO.md` |
+| 路径别名、SVN 边界、Git 隔离、嵌套仓库与隐藏脏状态防护 | `docs/defensive-patterns.md` |
+| 轻量化演进决策与后续规划 | `docs/TODO.md` |
 
-五条核心原则以 `docs/architecture.md` 为准：文件结构一致、版本体系独立、开发空间隔离、差异按需交换、映射仅存在于边界。
+核心原则以 `docs/architecture.md` 为准：内部设施严格治理、外部空间充分自治、跨空间差异准确传递（原生优先、编排而非仿真、显式优于隐式、数据安全优于便利、如实报告而非过度归因）。
 
 实现须保持以下约束：
 
 - 内部只有 `.svnwt/repo` 一份基线工作文件，SVN 与 Git 在同一目录维护各自元数据。由 `svn update` 原地更新，再由 Git 暂存和记录快照。
-- 版本控制能力优先复用 SVN/Git CLI。Python 负责配置、状态与编排，避免为同步或差异提取重新实现内容比较、完整目录搬运及逐文件启动 Git 读取历史。
+- 版本控制能力优先复用 SVN/Git CLI：`svnwt merge` 仅跨越 SVN/Git 边界且要求参与的 worktree 已对齐最新本地基线（`worktree -> svn` 调用原生 `svn patch`；`svn -> worktree` 要求目标 worktree 工作区干净，局部核验受影响路径的来源身份及 SVN `BASE` 与当前基线字节一致后，通过一次性临时索引构造基于基线的提交并调用原生 `git cherry-pick --no-commit`；直接 `worktree -> worktree` 显式拒绝，由用户在目标 worktree 内使用原生 Git 如 `git merge svnwt/<source>` / `git cherry-pick`）。`svnwt create` 支持 `--sync` 及 `--from-svn [--path ...]` 将原生 SVN 选定改动直接迁入新建 worktree。`--base` 仅保留于只读 `svnwt diff`。不引入临时 SVN 仓库、不仿真冲突语义、不建 `--dry-run` 虚拟对象库/索引沙箱、不自动翻译 `svn:ignore`；运行时不依赖 `svnadmin`。
 - External 在 worktree 中作为普通目录。来源清单由工具自动发现，只用于 SVN/Git 边界；worktree 的 Git 历史独立演进，不建立逐提交的 SVN Revision 对应关系。
-- Git 始终排除所有层级的 `.svn`，包括强制暂存时。SVN 状态检查只排除工具自有、未受 SVN 管理的根 `.git`，其余异常状态应明确报告。
+- Git 始终排除所有层级的 `.svn`，包括强制暂存时。本地共享忽略规则仅通过 `svnwt ignore` 显式管理并托管渲染至 `.svnwt/repo/.git/info/exclude`；忽略规则仅控制可见性，不授权删除文件。
 - 配置的原生 SVN 工作副本（CLI 空间名 `svn`）和各 worktree 是用户开发空间。基线同步只操作内部 repo，保留用户已有修改、暂存内容及正在进行的 Git 操作。
 - 当前 MVP 直接按现有架构演进。用户未要求时，不新增旧目录或旧状态格式的兼容分支；必要的数据迁移作为独立操作执行和验证。
 
@@ -41,16 +41,17 @@
 
 ## 差异与数据保护
 
-- 按 SVN/Git 提供的变更路径读取必要内容。路径过滤在内容读取前生效，Patch 预检只准备受影响文件。
-- 写入前在隔离目录完成预检；无法完整处理的变更在写入前明确拒绝。检查目标时同时考虑 Git 暂存区、工作文件、未跟踪/忽略文件及进行中的 Git 操作，SVN 侧同时检查属性/树冲突与忽略项。
-- 删除开发目录时保留可恢复的历史（拒绝游离 HEAD 或进行中的 Git 操作）；不得把“通过 Patch 迁移成功”当作 Git 历史已合并的证明。
+- 按 SVN/Git 提供的变更路径读取必要内容。路径过滤在内容读取前生效；来源端与目标端均防护 `assume-unchanged` / `skip-worktree` 隐藏状态。
+- 严格校验路径越界、目录层级与目标端大小写别名碰撞、目标目录障碍、External 来源身份与拓扑、SVN 文件属性、目标未提交本地移动（`moved-to`/`moved-from`）、独立 CR 换行、受影响目标二进制/非 UTF-8 内容、SVN 删除前像字节一致、删除触发的空目录删除与已计划删除/替换的 SVN 祖先目录及目标文件（防止 `svn patch` 静默恢复为 `R` 或绕过属性保护），在不全局覆盖用户 `.gitattributes` `diff`/`merge` 自治的前提下于补丁生成端隔离 `.gitattributes` 并核验最终补丁完整覆盖预期改动。
+- 正式写入开始后的失败、异常或临时目录清理失败一律保守归类为 `incomplete` 并保留已完成分组结果，绝不误报为未产生修改的 `rejected`；`svn patch` 遇任何 `rejected hunk` 或 `Skipped` 必须按固定列宽保留前导空格、显式列出被拒文件、精确 `.svnpatch.rej` 路径与跳过项并返回非 0 退出码。
+- 删除开发目录时保留可恢复的历史（拒绝游离 HEAD、进行中 Git 操作、锁定 worktree 及嵌套 `.git`/`.svn`/`.svnwt` 仓库）；不得把“通过 Patch 迁移成功”当作 Git 历史已合并的证明。
 - `.svnwt` 包含仓库及开发历史，是持久化数据。清理、移动或重建前核实引用关系、目标绝对路径和恢复方案；迁移后验证 Git 引用、工作区连接及来源记录。
 - 正式 SVN 提交、Git 提交、推送和发布，按用户明确要求执行。
 
 ## 命令输出
 
-- stdout 仅输出约定的 JSON 或原始 Patch；进度、阶段及耗时写入 stderr。
-- 原生 SVN/Git 日志实时完整转发，保留回车刷新的进度，避免抽样、重复末行和重放已输出的错误日志。
+- stdout 仅输出约定的 JSON 或原始 Patch；进度、阶段、原生工具输出及摘要提示写入 stderr。
+- 长耗时命令（`run(progress=True)`）实时转发回车刷新进度；本地补丁捕获命令（`run_capture`）完整捕获 `stdout`/`stderr` 后安全转发，展示流异常（含 `None`/已关闭流）不丢原生输出，避免抽样、重复末行和重放已输出的错误日志。
 - 不根据路径通知伪造下载速度或完成百分比。完整 Git 对象校验属于显式 `doctor`，普通操作使用必要的轻量检查。
 
 ## 验证方式

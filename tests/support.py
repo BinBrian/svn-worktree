@@ -49,7 +49,10 @@ class SvnwtTestCase(unittest.TestCase):
         definitions = f"{self.external_url} libs\n-r 2 {self.external_url} fixed\n"
         svn(self.seed, "propset", "svn:externals", definitions, ".")
         svn(self.seed, "commit", "-m", "main content and external definitions")
-        self.repo_uuid = svn_api.info(self.seed)["repository_uuid"]
+        # SVN may spell URI characters differently from Path.as_uri() (e.g. ! vs %21).
+        seed_info = svn_api.info(self.seed)
+        self.url = seed_info["url"]
+        self.repo_uuid = seed_info["repository_uuid"]
         self.project_root = self.root / "project"
         self.project_root.mkdir()
         self.svn_path = self.project_root / "checkout"

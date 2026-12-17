@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from svnwt import __version__
 from svnwt.files import find_path_conflict
-from svnwt.process import Error, git, run
+from svnwt.process import Error, git, run, run_capture
 from svnwt.project import _hide_dir_on_windows
 from svnwt.cli import main, parser
 
@@ -93,7 +93,7 @@ sys.exit(0 if flag.exists() else 3)
         self.assertEqual(out.getvalue().strip(), f"svnwt {__version__}")
 
         help_text = parser().format_help()
-        for command in ("init", "sync", "status", "doctor", "create", "update", "remove", "diff", "merge"):
+        for command in ("init", "sync", "status", "doctor", "create", "update", "remove", "ignore", "diff", "merge"):
             self.assertIn(command, help_text)
         self.assertIn("Attach an existing native SVN working copy", help_text)
         self.assertRegex(help_text, r"-C(?: DIR)?, --project DIR")
@@ -111,6 +111,13 @@ sys.exit(0 if flag.exists() else 3)
             parser().parse_args(["update", "--help"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("--sync", update_help.getvalue())
+        self.assertIn("--continue", update_help.getvalue())
+        self.assertIn("--abort", update_help.getvalue())
+        remove_help = io.StringIO()
+        with redirect_stdout(remove_help), self.assertRaises(SystemExit) as ctx:
+            parser().parse_args(["remove", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertNotIn("--clean-ignored", remove_help.getvalue())
 
         for argv in (["create"], ["update"], ["update", "--sync"], ["remove"], ["merge"], ["merge", "a"]):
             err = io.StringIO()
@@ -178,6 +185,86 @@ sys.exit(0 if flag.exists() else 3)
             self.assertIn("svnwt: conflict at file-", decoded)
         finally:
             err_wrap.detach()
+
+    def test_run_capture_progress_forwards_safely_and_cli_merge_does_not_replay_errors(self):
+        # run_capture(progress=True) captures complete separated stdout/stderr and forwards each once.
+        script = (
+            "import sys; sys.stdout.write('step-out\\n'); sys.stdout.flush(); "
+            "sys.stderr.write('native err line\\n'); sys.stderr.flush(); sys.exit(1)"
+        )
+        output = io.StringIO()
+        with redirect_stderr(output):
+            res = run_capture([sys.executable, "-c", script], progress=True)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(b"step-out", res.stdout)
+        self.assertIn(b"native err line", res.stderr)
+        self.assertEqual(output.getvalue().count("step-out"), 1)
+        self.assertEqual(output.getvalue().count("native err line"), 1)
+
+        # A failing display stderr stream (BrokenPipeError/OSError) must never corrupt captured results or crash.
+        class BrokenStderr:
+            encoding = "utf-8"
+            errors = "strict"
+
+            def flush(self):
+                raise BrokenPipeError("broken display pipe")
+
+            def write(self, text):
+                raise BrokenPipeError("broken display pipe")
+
+        with redirect_stderr(BrokenStderr()):
+            res_broken = run_capture([sys.executable, "-c", script], progress=True)
+        self.assertEqual(res_broken.returncode, 1)
+        self.assertIn(b"step-out", res_broken.stdout)
+        self.assertIn(b"native err line", res_broken.stderr)
+
+        # run(progress=True) also drains the child pipe cleanly even if display stderr raises BrokenPipeError.
+        with redirect_stderr(BrokenStderr()):
+            tail = run([sys.executable, "-c", "print('still drained')"], progress=True)
+        self.assertIn(b"still drained", tail)
+
+        # P2-1 regression: closed StringIO or None as sys.stderr must not crash run_capture(progress=True).
+        closed_err = io.StringIO()
+        closed_err.close()
+        for bad_stream in (closed_err, None):
+            with self.subTest(bad_stream=bad_stream), redirect_stderr(bad_stream):
+                res_bad = run_capture([sys.executable, "-c", script], progress=True)
+            self.assertEqual(res_bad.returncode, 1)
+            self.assertIn(b"step-out", res_bad.stdout)
+            self.assertIn(b"native err line", res_bad.stderr)
+
+        # CLI merge must NOT replay native stderr text twice for rejected, incomplete, or dry-run rejected.
+        for status, dry_run in (("rejected", False), ("incomplete", False), ("rejected", True)):
+            with self.subTest(status=status, dry_run=dry_run):
+                err_stream = io.StringIO()
+                out_stream = io.StringIO()
+
+                def fake_exec(args, _status=status, _dry_run=dry_run):
+                    sys.stderr.write("error: app.txt: does not match index\n")
+                    return {
+                        "source": "svn", "target": "a", "dry_run": _dry_run,
+                        "status": _status,
+                        "files": ["app.txt"], "conflicts": [], "rejected": [], "reject_files": [], "skipped": [],
+                        "reason": "error: app.txt: does not match index",
+                        "groups": [],
+                    }
+
+                argv = ["merge", "svn", "a", "--dry-run"] if dry_run else ["merge", "svn", "a"]
+                with patch("svnwt.cli.execute", side_effect=fake_exec), \
+                        redirect_stdout(out_stream), redirect_stderr(err_stream):
+                    self.assertEqual(main(argv), 1)
+                self.assertEqual(err_stream.getvalue().count("does not match index"), 1)
+                self.assertEqual(json.loads(out_stream.getvalue())["status"], status)
+
+    def test_run_capture_progress_handles_early_exit_stdin_close_without_losing_returncode(self):
+        # Child exits immediately with stderr before reading large stdin payload (triggers BrokenPipe/EINVAL on Windows).
+        script = "import sys; sys.stderr.write('early-fail\\n'); sys.stderr.flush(); sys.exit(7)"
+        payload = b"x" * 65536
+        err = io.StringIO()
+        with redirect_stderr(err):
+            res = run_capture([sys.executable, "-c", script], data=payload, progress=True)
+        self.assertEqual(res.returncode, 7)
+        self.assertIn(b"early-fail", res.stderr)
 
 
 if __name__ == "__main__":

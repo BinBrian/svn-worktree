@@ -1,8 +1,99 @@
 import os
+from pathlib import Path
 import shutil
+import stat
+import tempfile
+import time
+from typing import Dict, List, Optional, Tuple
 
-from .config import contained
+from .config import contained, is_link, is_relative_to
 from .process import Error, git
+
+
+def atomic_write_bytes(path, content):
+    if is_link(path):
+        raise Error(f"Links are unsupported: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(path.stat().st_mode) if path.is_file() else None
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".svnwt-", suffix=".tmp")
+    temporary = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name != "nt":
+            os.chmod(temporary, mode if mode is not None else 0o644)
+        for attempt in range(20):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt == 19:
+                    raise
+                time.sleep(0.01)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def validate_local_ignore_pattern(pattern):
+    if not isinstance(pattern, str):
+        raise Error("Ignore pattern must be a string")
+    if not pattern.strip():
+        raise Error("Ignore pattern must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pattern):
+        raise Error(f"Ignore pattern must be a single line without control characters: {pattern!r}")
+    if pattern.lstrip().startswith("#"):
+        raise Error(f"Ignore pattern must not start with '#': {pattern!r}")
+    if pattern.startswith("!"):
+        body = pattern[1:].strip().strip("/")
+        parts = [part.casefold() for part in body.replace("\\", "/").split("/") if part]
+        if ".svn" in parts or body in {"*", "**", "**/*"}:
+            raise Error(f"Local ignore pattern must not un-ignore .svn metadata: {pattern!r}")
+    return pattern
+
+
+def render_git_exclude_content(local_patterns=()):
+    lines = [
+        "# Managed by svnwt. Do not edit manually; use `svnwt ignore`.",
+    ]
+    if local_patterns:
+        lines.append("")
+        lines.append("# [local]")
+        lines.extend(local_patterns)
+    lines.append("")
+    lines.append("# [core]")
+    lines.append(".svn/")
+    lines.append("")
+    return "\n".join(lines).encode("utf-8")
+
+
+def assert_no_nested_vcs(root):
+    """Refuse removal if any nested .git/.svn/.svnwt metadata or unreadable directory exists inside a worktree."""
+    root_path = Path(root)
+
+    def _on_error(exc):
+        raise Error(f"Cannot inspect directory while checking worktree safety: {exc}") from exc
+
+    for parent, dirs, files in os.walk(root_path, followlinks=False, onerror=_on_error):
+        parent_path = Path(parent)
+        for name in (*dirs, *files):
+            if name.casefold() in {".git", ".svn", ".svnwt"}:
+                candidate = parent_path / name
+                if (
+                    parent_path == root_path
+                    and name == ".git"
+                    and not is_link(candidate)
+                    and candidate.is_file()
+                ):
+                    continue
+                rel = candidate.relative_to(root_path).as_posix()
+                raise Error(f"Worktree contains nested version-control metadata ({rel}); removal refused")
+        dirs[:] = [name for name in dirs if not is_link(parent_path / name)]
 
 
 def write_tree(root, files):
@@ -17,15 +108,27 @@ def init_git(root):
     configure_git(root)
 
 
+def _safe_git_info_path(root, name):
+    git_dir = root / ".git"
+    info_dir = git_dir / "info"
+    target = info_dir / name
+    for candidate in (root, git_dir, info_dir, target):
+        if is_link(candidate):
+            raise Error(f"Links are unsupported in managed Git {name} path: {candidate}")
+    if info_dir.exists() and not is_relative_to(info_dir.resolve(), root.resolve()):
+        raise Error(f"Managed Git {name} directory escapes repository: {info_dir}")
+    return target
+
+
 def configure_git(root):
-    # Keep source .gitattributes from changing snapshot bytes or running filters.
-    (root / ".git" / "info" / "attributes").write_text(
-        "* -text -filter -ident -working-tree-encoding\n", encoding="utf-8"
+    # Keep source .gitattributes from changing snapshot bytes or running filters without overriding user diff/merge.
+    attributes = _safe_git_info_path(root, "attributes")
+    atomic_write_bytes(
+        attributes,
+        b"* -text -eol -filter -ident -working-tree-encoding\n",
     )
-    exclude = root / ".git" / "info" / "exclude"
-    content = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-    if ".svn/" not in content.splitlines():
-        exclude.write_text(content.rstrip("\n") + "\n.svn/\n", encoding="utf-8")
+    exclude = _safe_git_info_path(root, "exclude")
+    atomic_write_bytes(exclude, render_git_exclude_content())
 
 
 def text_change(before, after):
@@ -57,6 +160,26 @@ def clear_code(root):
             shutil.rmtree(path)
         else:
             path.unlink()
+
+
+class PathSelection:
+    """Use the same spelling rules for safety checks and content selection."""
+
+    def __init__(self, paths, *, ignore_case=False):
+        self.paths = tuple(Path(path).as_posix() for path in paths)
+        self.ignore_case = ignore_case
+        self.keys = tuple(self._key(path) for path in self.paths)
+
+    def _key(self, path):
+        return path.casefold() if self.ignore_case else path
+
+    def matches(self, relative):
+        key = self._key(relative)
+        return not self.keys or any(key == path or key.startswith(path + "/") for path in self.keys)
+
+    def overlaps(self, relative):
+        key = self._key(relative)
+        return self.matches(relative) or any(path.startswith(key + "/") for path in self.keys)
 
 
 def is_case_insensitive(root, *, is_svn=False):
@@ -103,3 +226,41 @@ def find_path_conflict(candidates, existing, *, ignore_case=False):
     return None
 
 
+def _scan_dir_case_map(parent: Path, cache: Dict[Path, Dict[str, List[str]]]) -> Dict[str, List[str]]:
+    cached = cache.get(parent)
+    if cached is not None:
+        return cached
+    entries: Dict[str, List[str]] = {}
+    try:
+        with os.scandir(parent) as it:
+            for entry in it:
+                entries.setdefault(entry.name.casefold(), []).append(entry.name)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError as exc:
+        raise Error(f"Cannot inspect directory for case collisions: {parent}: {exc}") from exc
+    cache[parent] = entries
+    return entries
+
+
+def _find_disk_case_collision(root: Path, rel_paths: List[str]) -> Optional[Tuple[str, str]]:
+    cache: Dict[Path, Dict[str, List[str]]] = {}
+    for rel in rel_paths:
+        parts = Path(rel).parts
+        cur_dir = root
+        prefix_parts: List[str] = []
+        for idx, seg in enumerate(parts):
+            entries = _scan_dir_case_map(cur_dir, cache)
+            matches = entries.get(seg.casefold(), [])
+            if not matches:
+                break
+            if seg not in matches:
+                return "/".join([*prefix_parts, matches[0]]), "/".join([*prefix_parts, seg])
+            if len(matches) > 1:
+                other = next(name for name in matches if name != seg)
+                return "/".join([*prefix_parts, other]), "/".join([*prefix_parts, seg])
+            prefix_parts.append(seg)
+            cur_dir = cur_dir / seg
+            if idx < len(parts) - 1 and not cur_dir.is_dir():
+                break
+    return None

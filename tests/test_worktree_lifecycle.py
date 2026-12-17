@@ -5,7 +5,7 @@ import sys
 import unittest
 from unittest.mock import patch as mock_patch
 
-from svnwt.patch import apply, extract
+from svnwt.patch import extract, merge
 from svnwt.process import Error, git, run, svn
 
 try:
@@ -119,11 +119,10 @@ class WorktreeLifecycleTests(SvnwtTestCase):
                 self.project.update("b")
             self.assertEqual((wt_b / "Cache.local").read_bytes(), b"ff precious cache\n")
 
-    def test_update_and_apply_preserve_an_existing_history_only_merge(self):
+    def test_update_and_merge_preserve_an_existing_history_only_merge(self):
         wt = self.initialize()
-        self.project.create("b")
-        (self.project.workspace("b") / "app.txt").write_bytes(b"incoming\n")
-        incoming = extract(self.project, "b")
+        svn_dir = self.project.config.svn_path
+        (svn_dir / "app.txt").write_bytes(b"incoming\n")
         git(wt, "checkout", "-b", "side")
         git(wt, "commit", "--allow-empty", "-m", "history-only change")
         git(wt, "checkout", "svnwt/a")
@@ -136,11 +135,12 @@ class WorktreeLifecycleTests(SvnwtTestCase):
         with self.assertRaisesRegex(Error, "existing Git operation"):
             self.project.update("a")
         with self.assertRaisesRegex(Error, "existing Git operation"):
-            apply(self.project, "a", incoming)
+            merge(self.project, "svn", "a")
         self.assertEqual(pending.read_bytes(), before)
 
     def test_git_user_config_isolation_noprefix_color_and_merge_ff_only(self):
         wt = self.initialize()
+        svn_dir = self.project.config.svn_path
         self.project.create("b")
         # Simulate aggressive ~/.gitconfig settings inside repo config.
         git(self.project.repo, "config", "diff.noprefix", "true")
@@ -153,7 +153,9 @@ class WorktreeLifecycleTests(SvnwtTestCase):
         git(wt, "commit", "-m", "local branch commit")
         data = extract(self.project, "a")
         self.assertTrue(data.startswith(b"diff --git a/app.txt b/app.txt\n"))
-        apply(self.project, "b", data)
+        self.assertEqual(merge(self.project, "a", "svn")["status"], "applied")
+        self.assertEqual((svn_dir / "app.txt").read_bytes(), b"config isolated\n")
+        self.assertEqual(merge(self.project, "svn", "b")["status"], "applied")
         self.assertEqual((self.project.workspace("b") / "app.txt").read_bytes(), b"config isolated\n")
         (self.seed / "remove.txt").write_bytes(b"remote diverging\n")
         svn(self.seed, "commit", "-m", "diverge")
@@ -330,6 +332,7 @@ class WorktreeLifecycleTests(SvnwtTestCase):
         self.project.create("b")
         wt_b = self.project.workspace("b")
         (wt_a / "remove.txt").write_bytes(b"local change\n")
+        (self.project.config.svn_path / "remove.txt").write_bytes(b"svn local change\n")
         # Touching binary.dat mtime without changing bytes must not fail diff extraction.
         bin_path = wt_a / "binary.dat"
         bin_stat = bin_path.stat()
@@ -337,7 +340,8 @@ class WorktreeLifecycleTests(SvnwtTestCase):
         for wt, cmd in (
             (wt_b, ("status",)),
             (wt_a, ("diff", "a")),
-            (wt_b, ("merge", "a", "b", "--dry-run")),
+            (wt_a, ("merge", "a", "svn", "--dry-run")),
+            (wt_b, ("merge", "svn", "b", "--dry-run")),
         ):
             with self.subTest(command=cmd):
                 index = Path(git(wt, "rev-parse", "--git-path", "index").decode().strip())
@@ -348,7 +352,15 @@ class WorktreeLifecycleTests(SvnwtTestCase):
                 os.utime(target_file, (info.st_atime, info.st_mtime + 10))
                 before_index = index.read_bytes()
                 before_state = self.project.state_file.read_bytes()
-                run([sys.executable, "-m", "svnwt", "-C", self.project_root, *cmd], cwd=self.project_root)
+                expected_reject = cmd == ("merge", "a", "svn", "--dry-run")
+                output = run(
+                    [sys.executable, "-m", "svnwt", "-C", self.project_root, *cmd],
+                    cwd=self.project_root, ok=(1,) if expected_reject else (0,),
+                )
+                if expected_reject:
+                    preview = json.loads(output)
+                    self.assertEqual(preview["status"], "incomplete")
+                    self.assertEqual(preview["rejected"], ["remove.txt"])
                 self.assertEqual(self.project.state_file.read_bytes(), before_state)
                 self.assertEqual(index.read_bytes(), before_index)
 

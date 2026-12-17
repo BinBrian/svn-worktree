@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch as mock_patch
 
 from svnwt.config import Config, STATE_SCHEMA, _resolve_abs
-from svnwt.patch import apply, extract
+from svnwt.patch import extract, merge
 from svnwt.process import Error, git, run, svn
 from svnwt.project import Project
 
@@ -108,6 +108,7 @@ class BaselineSyncTests(SvnwtTestCase):
                     "svn": {"path": "real-wc", "url": self.url, "repository_uuid": self.repo_uuid},
                     "worktrees_dir": "worktrees",
                     "baseline": "0" * 40,
+                    "ignores": [],
                     "worktrees": {},
                 }),
                 encoding="utf-8",
@@ -122,6 +123,7 @@ class BaselineSyncTests(SvnwtTestCase):
                     "svn": {"path": "wrong-wc", "url": self.url, "repository_uuid": self.repo_uuid},
                     "worktrees_dir": "worktrees",
                     "baseline": "0" * 40,
+                    "ignores": [],
                     "worktrees": {},
                 }),
                 encoding="utf-8",
@@ -194,13 +196,12 @@ class BaselineSyncTests(SvnwtTestCase):
         # Replacing native WC with a different repository UUID must be rejected by doctor and merge->svn.
         svn(self.svn_path, "switch", self.url)
         (wt / "app.txt").write_bytes(b"wt edit\n")
-        patch_data = extract(self.project, "a")
         fake_info = {"url": self.url, "repository_uuid": "00000000-0000-0000-0000-000000000000", "revision": 1}
         with mock_patch("svnwt.project.svn_api.wc_root_info", return_value=fake_info):
             with self.assertRaisesRegex(Error, "repository UUID differs"):
                 self.project.doctor(full=False)
             with self.assertRaisesRegex(Error, "repository UUID differs"):
-                apply(self.project, "svn", patch_data, dry_run=True)
+                merge(self.project, "a", "svn", dry_run=True)
 
     def test_init_rejects_versioned_subdirectory_with_stray_svn_metadata(self):
         self.checkout_svn()
@@ -214,7 +215,7 @@ class BaselineSyncTests(SvnwtTestCase):
         self.assertFalse(self.project.meta.exists())
 
     def test_init_and_sync_with_at_sign_in_svn_url(self):
-        at_url = (self.root / "repository").as_uri() + "/v@beta"
+        at_url = self.url.rsplit("/", 1)[0] + "/v@beta"
         svn(self.root, "mkdir", at_url + "@", "-m", "branch with at sign")
         at_proj = self.root / "at-project"
         at_proj.mkdir()

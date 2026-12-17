@@ -1,11 +1,13 @@
 from collections import deque
 import os
 from pathlib import Path
+from urllib.parse import unquote
 import shlex
 import xml.etree.ElementTree as ET
 
 from .config import contained, is_relative_to
-from .process import Error, svn
+from .files import PathSelection, is_case_insensitive
+from .process import Error, blobs, chunk_args, git, svn
 
 
 def chunk_entries(entries, max_items=100, max_chars=16000):
@@ -45,10 +47,6 @@ def resolve_xml_target(wc, raw_path, by_key):
         if key in by_key:
             return by_key[key]
     return raw_path
-
-
-def _paths_overlap(rel, paths):
-    return any(rel == name or rel.startswith(name + "/") or name.startswith(rel + "/") for name in paths)
 
 
 def xml(root, *args):
@@ -269,41 +267,45 @@ def manifest(root, managed_git=False):
     return result
 
 
-def local_changes(root, paths=()):
+def local_changes(root, paths=(), *, owners=None):
     before, after = {}, {}
+    selection = PathSelection(paths, ignore_case=is_case_insensitive(root, is_svn=True))
     copies, _, missing_externals = _discover(root, no_ignore=False, strict_externals=False)
     for ext_path in missing_externals:
         ext_rel = ext_path.relative_to(root).as_posix()
-        if not paths or _paths_overlap(ext_rel, paths):
+        if selection.overlaps(ext_rel):
             raise Error(f"External checkout is missing: {ext_path}")
     entries = list(_iter_wc_statuses(copies))
     nonempty = set()
     for _, path, status in entries:
         rel = path.relative_to(root).as_posix()
+        item = status["item"]
         if status.get("wc-locked") == "true":
-            if not paths or rel == "." or _paths_overlap(rel, paths):
+            if rel == "." or selection.overlaps(rel):
                 raise Error(f"SVN working copy is locked at {path}; run 'svn cleanup' before continuing")
-        if status.get("moved-to") or status.get("moved-from"):
-            if not paths or _paths_overlap(rel, paths):
+        if (
+            status.get("moved-to")
+            or status.get("moved-from")
+            or status.get("tree-conflicted") == "true"
+            or status.get("switched") == "true"
+            or (
+                item not in {"unversioned", "ignored"}
+                and (status.get("props") not in {None, "none", "normal"} or status.get("copied") == "true")
+            )
+        ):
+            if selection.overlaps(rel):
                 raise Error("SVN property, copy, move, switch and conflict changes are unsupported")
-        if status.get("item") == "added" and path.is_file():
+        if item == "added" and path.is_file():
             nonempty.update(parent for parent in path.parents if is_relative_to(parent, root))
     matched = []
     deleted_by_wc = {}
     base_check_by_wc = {}
     for wc, path, status in entries:
         rel = path.relative_to(root).as_posix()
-        if paths and not any(rel == name or rel.startswith(name + "/") for name in paths):
+        if not selection.matches(rel):
             continue
         item = status["item"]
-        if item in {"unversioned", "ignored"}:
-            continue
-        if (status.get("props") not in {None, "none", "normal"}
-                or status.get("copied") == "true"
-                or status.get("tree-conflicted") == "true"
-                or status.get("switched") == "true"):
-            raise Error("SVN property, copy, move, switch and conflict changes are unsupported")
-        if item in {"normal", "external", "none"}:
+        if item in {"unversioned", "ignored", "normal", "external", "none"}:
             continue
         if item not in {"modified", "added", "deleted"}:
             raise Error(f"Unsupported SVN state {item}: {path}")
@@ -313,6 +315,8 @@ def local_changes(root, paths=()):
         if path.is_dir():
             raise Error("Directory additions/deletions must be transferred as explicit file changes; empty directories are unsupported")
         matched.append((wc, rel, path, item))
+        if owners is not None:
+            owners[rel] = wc.relative_to(root).as_posix()
         if item == "deleted":
             deleted_by_wc.setdefault(wc, []).append((rel, path))
         if item in {"modified", "deleted"}:
@@ -342,29 +346,6 @@ def local_changes(root, paths=()):
     return before, after
 
 
-def dirty_summary(root):
-    all_dirty, versioned_dirty = set(), set()
-    copies, _, missing_externals = _discover(root, no_ignore=True, strict_externals=False)
-    for ext_path in missing_externals:
-        rel = ext_path.relative_to(root).as_posix()
-        all_dirty.add(rel)
-        versioned_dirty.add(rel)
-    for path, status in _iter_statuses(copies):
-        if not _is_dirty(status):
-            continue
-        rel = path.relative_to(root).as_posix()
-        all_dirty.add(rel)
-        if not (
-            status.get("item") in {"unversioned", "ignored"}
-            and status.get("props") in {None, "none", "normal"}
-            and status.get("tree-conflicted") != "true"
-            and status.get("switched") != "true"
-            and status.get("wc-locked") != "true"
-        ):
-            versioned_dirty.add(rel)
-    return all_dirty, versioned_dirty
-
-
 def dirty_paths(root, no_ignore=False):
     copies, _, missing_externals = _discover(root, no_ignore=no_ignore, strict_externals=False)
     result = {
@@ -375,3 +356,151 @@ def dirty_paths(root, no_ignore=False):
     for ext_path in missing_externals:
         result.add(ext_path.relative_to(root).as_posix())
     return result
+
+
+def discover_wcs(root, *, no_ignore=True):
+    return _discover(root, no_ignore=no_ignore, strict_externals=False)
+
+
+def status_map_from_doc(wc, document):
+    wc_abs = Path(os.path.abspath(str(wc)))
+    wc_resolved = wc.resolve()
+    bases = [wc_abs]
+    if wc_resolved != wc_abs:
+        bases.append(wc_resolved)
+    result = {}
+    for entry in document.iter("entry"):
+        status = entry.find("wc-status")
+        if status is None:
+            continue
+        if status.attrib.get("file-external") == "true":
+            raise Error("File externals are unsupported; directory externals are supported")
+        raw_path = Path(entry.attrib["path"])
+        norm_path = Path(os.path.normpath(str(raw_path if raw_path.is_absolute() else (wc_abs / raw_path))))
+        rel = None
+        for base in bases:
+            try:
+                rel = norm_path.relative_to(base).as_posix()
+                break
+            except ValueError:
+                pass
+        if rel is None:
+            rel = Path(os.path.relpath(str(norm_path), str(wc_abs))).as_posix()
+        result[rel] = dict(status.attrib)
+    return result
+
+
+def wc_status_map(wc, *, no_ignore=True):
+    options = ["--no-ignore"] if no_ignore else []
+    doc = xml(wc, "status", "--ignore-externals", *options, str(wc) + "@")
+    return status_map_from_doc(wc, doc)
+
+
+def longest_owner(rel_path: str, owners) -> str:
+    best = "."
+    for owner in owners:
+        if owner == ".":
+            continue
+        if rel_path == owner or rel_path.startswith(owner + "/"):
+            if best == "." or len(owner) > len(best):
+                best = owner
+    return best
+
+
+def verify_source_matches_baseline(project, extracted, baseline):
+    """Verify SVN source identity, External topology, and affected-file BASE bytes against baseline R.
+
+    Returns `{rel_path: mode_str}` for paths present in `baseline` so file modes (e.g. 100755)
+    are preserved when building the transfer commit on top of `baseline`.
+    """
+    expected = {entry["path"]: entry for entry in project._validate_manifest(baseline)["sources"]}
+    owners = {"."}
+    for delta in extracted.deltas:
+        owner = extracted.owners[delta.path]
+        owners.add(owner)
+        expected_owner = longest_owner(delta.path, expected)
+        if expected_owner != owner:
+            raise Error(
+                f"SVN source topology differs from current baseline at '{delta.path}': "
+                f"baseline expects '{expected_owner}', SVN resolves to '{owner}'"
+            )
+    for owner in sorted(owners):
+        if owner not in expected:
+            raise Error(f"SVN external '{owner}' is not in current baseline; run 'svnwt sync' first")
+        try:
+            actual = wc_root_info(project.config.svn_path / owner)
+        except (Error, OSError, ValueError) as exc:
+            raise Error(f"Cannot verify SVN source identity at '{owner}': {exc}") from exc
+        reference = expected[owner]
+        if not actual.get("url") or not actual.get("repository_uuid"):
+            raise Error(f"Cannot verify SVN source identity at '{owner}'")
+        if unquote(actual["url"].rstrip("/")) != unquote(reference["url"].rstrip("/")):
+            if owner == ".":
+                raise Error("SVN working copy URL differs from current baseline")
+            raise Error(f"SVN external identity mismatch at '{owner}': URL differs from current baseline")
+        if actual["repository_uuid"] != reference["repository_uuid"]:
+            if owner == ".":
+                raise Error("SVN working copy repository UUID differs from current baseline")
+            raise Error(f"SVN external identity mismatch at '{owner}': repository UUID differs from current baseline")
+
+    query_paths = set()
+    for delta in extracted.deltas:
+        query_paths.add(delta.path)
+        cur = delta.path
+        while "/" in cur:
+            cur = cur.rsplit("/", 1)[0]
+            query_paths.add(cur)
+
+    entries = {}
+    for chunk in chunk_args(sorted(query_paths)):
+        raw = git(project.repo, "ls-tree", "-z", baseline, "--", *chunk, no_optional_locks=True)
+        for record in raw.split(b"\0"):
+            if not record or b"\t" not in record:
+                continue
+            meta, path_bytes = record.split(b"\t", 1)
+            fields = meta.split()
+            if len(fields) < 3:
+                continue
+            mode = fields[0].decode("ascii", "replace")
+            kind = fields[1].decode("ascii", "replace")
+            oid = fields[2].decode("ascii", "replace")
+            entries[path_bytes.decode("utf-8", "replace")] = (kind, mode, oid)
+
+    blob_oids = [
+        entries[delta.path][2]
+        for delta in extracted.deltas
+        if delta.before is not None and delta.path in entries and entries[delta.path][0] == "blob"
+    ]
+    fetched = blobs(project.repo, blob_oids) if blob_oids else {}
+
+    mismatched = []
+    base_modes = {}
+    for delta in extracted.deltas:
+        anc_obstructed = False
+        cur = delta.path
+        while "/" in cur:
+            cur = cur.rsplit("/", 1)[0]
+            anc = entries.get(cur)
+            if anc is not None and anc[0] != "tree":
+                anc_obstructed = True
+                break
+        if anc_obstructed:
+            mismatched.append(delta.path)
+            continue
+        entry = entries.get(delta.path)
+        if delta.before is None:
+            if entry is not None:
+                mismatched.append(delta.path)
+        else:
+            if entry is None or entry[0] != "blob" or fetched[entry[2]] != delta.before:
+                mismatched.append(delta.path)
+            else:
+                base_modes[delta.path] = entry[1]
+
+    if mismatched:
+        sample = ", ".join(sorted(mismatched)[:5])
+        raise Error(
+            f"SVN source BASE differs from current baseline ({baseline[:12]}) for: {sample}; "
+            f"run 'svnwt sync' (and 'svnwt update <worktree>' if targeting an existing worktree) first"
+        )
+    return base_modes
