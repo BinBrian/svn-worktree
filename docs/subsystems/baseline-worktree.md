@@ -9,7 +9,7 @@ svnwt init <svn-path> [--worktrees <dir>]
 svnwt init
 svnwt sync
 svnwt status
-svnwt create <name>
+svnwt create <name> [--sync] [--from-svn [--path <rel>...]]
 svnwt update <name> [--sync | --continue | --abort]
 svnwt remove <name>
 svnwt ignore list
@@ -63,7 +63,8 @@ svnwt doctor
   - `ignore add` / `ignore remove` 校验单行合法模式（禁止注释、全部 ASCII 控制字符 `0x00`–`0x1f`/`0x7f` 与反忽略 `.svn`），在 `project.lock` 保护下原子更新 `state.json` 并通过安全原子写重渲染 `.svnwt/repo/.git/info/exclude`（渲染失败时回滚 `state.json`）。
   - **忽略规则仅用于控制工作区可见性，不代表数据删除授权**；所有 worktree 共享同一份本地排除规则，不污染工作区 `.gitignore`。
 - **创建与更新（`create` / `update`）**：
-  - `create` 从当前最新基线创建具名分支 `svnwt/<name>` 及独立 worktree（路径位于 `<worktrees>/<name>`）。
+  - `create` 从当前最新基线创建具名分支 `svnwt/<name>` 及独立 worktree（路径位于 `<worktrees>/<name>`），返回含 `baseline` 的 JSON；附加 `--sync` 时先同步远端基线再创建；附加 `--from-svn`（可选重复 `--path <rel>`）时，在建 worktree 之前完成原生 SVN 变更抽取、非空校验、来源身份与受影响路径 `BASE == R` 校验及基线大小写碰撞检查，任一前置检查失败均不创建 worktree 或分支，全部通过后创建 worktree 并将选定改动通过原生 Git 迁入暂存区（未选中的 SVN 本地修改留在原生 SVN 原地不动）。`--path` 仅允许配合 `--from-svn` 使用。
+  - `create --from-svn` 在开始创建分支和 worktree 前启动传递记录。此后失败返回 `incomplete` 并保留已知分组，Ctrl+C 额外返回 `interrupted: true` 及退出码 130。重试前检查 `svnwt status`、目标目录及暂存内容，工具不会自动删除已创建的分支或目录。
   - `update` 要求 worktree 工作区无未提交修改和未跟踪文件（被忽略的本地缓存不阻断更新）、无进行中的 Git 操作、历史未偏离记录基线，且新基线与本地忽略文件无路径冲突；附加 `--sync` 时先同步远端基线再合入。
   - `update` 通过原生 Git merge 引入新基线；命中内容冲突时保留 `MERGE_HEAD` 原生现场（不推进 `base`，不改写 `MERGE_MSG`，也不在 `state.json` 写入冗余的临时状态）；CLI 传入 `-C` 时冲突恢复提示附带转义后的 `-C` 参数。用户解决并暂存后可运行 `svnwt update <name> --continue`（通过 `git commit --no-edit --cleanup=strip` 完成提交并精准推进 `base` 到实际合入的 `MERGE_HEAD` 基线提交，即使期间并发 `sync` 已推进项目 `baseline`），或运行 `svnwt update <name> --abort` 执行原生 `git merge --abort`。**契约边界**：`--continue` 与 `--abort` 以原生 Git `MERGE_HEAD` 为唯一真相源，仅操作“当前 `MERGE_HEAD` 为合法且更新于已记录 `base` 的基线提交（具备有效 `.svnwt/baselines/<commit>.json` 清单）”的合并现场，拒绝触碰任意业务分支合并，也不为了防用户对同一基线自行执行原生合并而篡改 `MERGE_MSG`。若用户已用原生 `git` 直接完成或中止合并，后续 `--continue`/`--abort` 报错拒绝，`effective_base()` 与下一次 `update` 自动识别已合入基线。
 - **安全移除（`remove`）**：

@@ -378,7 +378,7 @@ class RunnerTests(unittest.TestCase):
         wt_checks = run._check_deterministic(svn_to_wt_expected, before_svn_wt, after_svn_wt)
         self.assertTrue(wt_checks["target_only_expected_files_changed"])
         self.assertFalse(wt_checks["target_head_unchanged"])
-        # git apply --3way legitimately stages expected transferred files (app.txt),
+        # git cherry-pick --no-commit legitimately stages expected transferred files (app.txt),
         # but staging an extra file OR unstaging a pre-existing unrelated staged file must fail.
         self.assertTrue(wt_checks["target_only_expected_files_staged"])
         after_svn_wt["worktrees"]["feature-b"]["staged"] += ":100644 100644 ccc ddd M\textra.txt\n"

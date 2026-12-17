@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Set
 from . import git_apply, svn as svn_api, svn_patch
 from .config import contained
 from .files import PathSelection, changes, clear_code, init_git, is_case_insensitive, text_change, write_tree
-from .process import Error, blobs, chunk_args, git, write_progress
+from .process import Error, blobs, chunk_args, git
 from .transfer import ExtractedDelta, FileDelta, Transfer
 
 
@@ -27,29 +27,6 @@ def read_files(root, paths):
     return files
 
 
-def _resolve_manifest_commit(project, root, reference, *, explicit_base=False):
-    if not explicit_base:
-        return reference
-    if (project.meta / "baselines" / (reference + ".json")).is_file():
-        return reference
-    latest = project.state()["baseline"]
-    candidates = [
-        line.strip()
-        for line in git(root, "merge-base", "--all", reference, latest, ok=(0, 1), no_optional_locks=True).decode().splitlines()
-        if line.strip()
-    ]
-    if len(candidates) != 1:
-        return None
-    chain = {
-        line.strip()
-        for line in git(project.repo, "rev-list", "--first-parent", latest, no_optional_locks=True).decode().splitlines()
-        if line.strip()
-    }
-    if candidates[0] in chain:
-        return candidates[0]
-    return None
-
-
 def _find_hidden_index_flags(root: Path, selectors: List[str]) -> List[str]:
     flagged = set()
     chunks = list(chunk_args(selectors)) if selectors else [[]]
@@ -67,7 +44,9 @@ def _find_hidden_index_flags(root: Path, selectors: List[str]) -> List[str]:
     return sorted(flagged)
 
 
-def extract_deltas(project, name, paths=(), base=None, *, include_patch: bool = True) -> ExtractedDelta:
+def extract_deltas(
+    project, name, paths=(), base=None, *, include_patch: bool = True, require_aligned_baseline: bool = False
+) -> ExtractedDelta:
     paths = PathSelection(paths).paths
     root = project.workspace(name)
     for path in paths:
@@ -82,12 +61,19 @@ def extract_deltas(project, name, paths=(), base=None, *, include_patch: bool = 
         return ExtractedDelta(source="svn", deltas=deltas, owners=owners)
     project._assert_registered_worktree(name, root)
     project.assert_no_git_operation(root)
-    if base:
+    if require_aligned_baseline:
+        if base:
+            raise Error("--base is only supported by 'svnwt diff'")
+        reference = project.assert_aligned_baseline(name)
+    elif base:
         reference = git(
             root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}", no_optional_locks=True
         ).decode().strip()
     else:
-        reference = project.effective_base(name)
+        try:
+            reference = project.effective_base(name)
+        except Error as exc:
+            raise Error(f"{exc}; use 'svnwt diff {name} --base <commit>' to choose a comparison point") from exc
     # The same literal scope must reach index guards and both diff-index calls.
     prefix = ":(icase,literal)" if paths and is_case_insensitive(root) else ":(literal)"
     selectors = [prefix + path for path in paths]
@@ -143,7 +129,7 @@ def extract_deltas(project, name, paths=(), base=None, *, include_patch: bool = 
                 "--src-prefix=a/", "--dst-prefix=b/", reference, "--", *selectors, no_optional_locks=True,
             )
             _verify_generated_patch(raw_patch, deltas)
-    manifest_commit = _resolve_manifest_commit(project, root, reference, explicit_base=bool(base))
+    manifest_commit = reference if require_aligned_baseline else None
     return ExtractedDelta(
         source=name,
         deltas=deltas,
@@ -190,13 +176,14 @@ def extract(project, name, paths=(), base=None) -> bytes:
 def _check_target(project, name, root):
     if name == "svn":
         project.check_svn_identity(root)
-        return
+        return project.state()["baseline"]
     project._assert_registered_worktree(name, root)
-    project.assert_no_git_operation(root)
+    project.assert_clean_worktree(name, root)
+    return project.assert_aligned_baseline(name)
 
 
-def _validate_delta_paths(root, paths, *, is_svn):
-    ignore_case = is_case_insensitive(root, is_svn=is_svn)
+def _validate_delta_paths(root, paths, *, is_svn, case_root=None):
+    ignore_case = is_case_insensitive(case_root or root, is_svn=is_svn)
     norm = str.casefold if ignore_case else (lambda value: value)
     norm_to_path: Dict[str, str] = {}
     norm_to_dir: Dict[str, str] = {}
@@ -351,11 +338,13 @@ def _validate_merge_pair(source: str, target: str):
         )
 
 
-def merge(project, source: str, target: str, paths=(), base=None, dry_run: bool = False) -> dict:
+def merge(project, source: str, target: str, paths=(), dry_run: bool = False) -> dict:
     _validate_merge_pair(source, target)
     root = project.workspace(target)
-    _check_target(project, target, root)
-    extracted = extract_deltas(project, source, paths=paths, base=base, include_patch=False)
+    baseline = _check_target(project, target, root)
+    extracted = extract_deltas(
+        project, source, paths=paths, include_patch=False, require_aligned_baseline=(source != "svn")
+    )
     files = sorted(d.path for d in extracted.deltas)
     transfer = Transfer(source, target, dry_run, files)
     if not files:
@@ -365,13 +354,47 @@ def merge(project, source: str, target: str, paths=(), base=None, dry_run: bool 
         if target == "svn":
             svn_patch.merge_to_svn(project, extracted, root, transfer, make_patch_from_deltas)
         else:
-            transfer.warnings.extend(svn_api.source_warnings(project, target, extracted))
-            for warning in transfer.warnings:
-                write_progress(f"svnwt: warning: {warning}\n")
-            patch_bytes = make_patch_from_deltas(project, extracted.deltas)
-            git_apply.apply_to_worktree(project, root, patch_bytes, extracted.deltas, transfer)
+            base_modes = svn_api.verify_source_matches_baseline(project, extracted, baseline)
+            git_apply.apply_to_worktree(project, root, extracted.deltas, baseline, base_modes, transfer)
     except (Exception, KeyboardInterrupt) as exc:
         if not transfer.execution_started and not isinstance(exc, KeyboardInterrupt):
             raise
         transfer.fail(exc)
     return transfer.result()
+
+
+def create_from_svn(project, name: str, *, sync: bool = False, paths=()) -> dict:
+    paths = PathSelection(paths).paths
+    for path in paths:
+        contained(project.config.svn_path, path)
+    target_path = project.validate_new_worktree(name)
+    if sync:
+        project.sync()
+    baseline = project.state()["baseline"]
+    extracted = extract_deltas(project, "svn", paths=paths, include_patch=False)
+    files = sorted(d.path for d in extracted.deltas)
+    if not files:
+        raise Error("No SVN changes matched; worktree was not created")
+    _validate_delta_paths(target_path, files, is_svn=False, case_root=project.repo)
+    base_modes = svn_api.verify_source_matches_baseline(project, extracted, baseline)
+    case_collision = git_apply.find_baseline_case_collision(project.repo, baseline, files)
+    if case_collision is not None:
+        actual_rel, expected_rel = case_collision
+        raise Error(
+            f"Case-alias collision with current baseline: '{actual_rel}' vs '{expected_rel}'; "
+            f"worktree was not created"
+        )
+    transfer = Transfer("svn", name, False, files)
+    transfer.begin(transfer.prepare(".", files))
+    try:
+        project.create(name)
+        git_apply.apply_to_worktree(project, target_path, extracted.deltas, baseline, base_modes, transfer)
+    except (Exception, KeyboardInterrupt) as exc:
+        transfer.fail(exc)
+    return {
+        **transfer.result(),
+        "workspace": name,
+        "operation": "create",
+        "baseline": baseline,
+        "from_svn": True,
+    }

@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 from .config import contained, is_relative_to
 from .files import PathSelection, is_case_insensitive
-from .process import Error, svn
+from .process import Error, blobs, chunk_args, git, svn
 
 
 def chunk_entries(entries, max_items=100, max_chars=16000):
@@ -407,32 +407,100 @@ def longest_owner(rel_path: str, owners) -> str:
     return best
 
 
-def source_warnings(project, target, extracted):
-    try:
-        base = project.effective_base(target)
-        expected = {entry["path"]: entry for entry in project._validate_manifest(base)["sources"]}
-    except (Error, OSError, ValueError):
-        yield "Cannot verify SVN source identity against the target baseline"
-        return
+def verify_source_matches_baseline(project, extracted, baseline):
+    """Verify SVN source identity, External topology, and affected-file BASE bytes against baseline R.
+
+    Returns `{rel_path: mode_str}` for paths present in `baseline` so file modes (e.g. 100755)
+    are preserved when building the transfer commit on top of `baseline`.
+    """
+    expected = {entry["path"]: entry for entry in project._validate_manifest(baseline)["sources"]}
     owners = {"."}
     for delta in extracted.deltas:
         owner = extracted.owners[delta.path]
         owners.add(owner)
-        if longest_owner(delta.path, expected) != owner:
-            yield f"SVN source topology differs from the target baseline at '{delta.path}'"
+        expected_owner = longest_owner(delta.path, expected)
+        if expected_owner != owner:
+            raise Error(
+                f"SVN source topology differs from current baseline at '{delta.path}': "
+                f"baseline expects '{expected_owner}', SVN resolves to '{owner}'"
+            )
     for owner in sorted(owners):
         if owner not in expected:
-            continue
+            raise Error(f"SVN external '{owner}' is not in current baseline; run 'svnwt sync' first")
         try:
             actual = wc_root_info(project.config.svn_path / owner)
-        except (Error, OSError, ValueError):
-            yield f"Cannot verify SVN source identity at '{owner}'"
-            continue
+        except (Error, OSError, ValueError) as exc:
+            raise Error(f"Cannot verify SVN source identity at '{owner}': {exc}") from exc
         reference = expected[owner]
         if not actual.get("url") or not actual.get("repository_uuid"):
-            yield f"Cannot verify SVN source identity at '{owner}'"
-            continue
+            raise Error(f"Cannot verify SVN source identity at '{owner}'")
         if unquote(actual["url"].rstrip("/")) != unquote(reference["url"].rstrip("/")):
-            yield f"SVN source URL differs from the target baseline at '{owner}'"
+            if owner == ".":
+                raise Error("SVN working copy URL differs from current baseline")
+            raise Error(f"SVN external identity mismatch at '{owner}': URL differs from current baseline")
         if actual["repository_uuid"] != reference["repository_uuid"]:
-            yield f"SVN source repository UUID differs from the target baseline at '{owner}'"
+            if owner == ".":
+                raise Error("SVN working copy repository UUID differs from current baseline")
+            raise Error(f"SVN external identity mismatch at '{owner}': repository UUID differs from current baseline")
+
+    query_paths = set()
+    for delta in extracted.deltas:
+        query_paths.add(delta.path)
+        cur = delta.path
+        while "/" in cur:
+            cur = cur.rsplit("/", 1)[0]
+            query_paths.add(cur)
+
+    entries = {}
+    for chunk in chunk_args(sorted(query_paths)):
+        raw = git(project.repo, "ls-tree", "-z", baseline, "--", *chunk, no_optional_locks=True)
+        for record in raw.split(b"\0"):
+            if not record or b"\t" not in record:
+                continue
+            meta, path_bytes = record.split(b"\t", 1)
+            fields = meta.split()
+            if len(fields) < 3:
+                continue
+            mode = fields[0].decode("ascii", "replace")
+            kind = fields[1].decode("ascii", "replace")
+            oid = fields[2].decode("ascii", "replace")
+            entries[path_bytes.decode("utf-8", "replace")] = (kind, mode, oid)
+
+    blob_oids = [
+        entries[delta.path][2]
+        for delta in extracted.deltas
+        if delta.before is not None and delta.path in entries and entries[delta.path][0] == "blob"
+    ]
+    fetched = blobs(project.repo, blob_oids) if blob_oids else {}
+
+    mismatched = []
+    base_modes = {}
+    for delta in extracted.deltas:
+        anc_obstructed = False
+        cur = delta.path
+        while "/" in cur:
+            cur = cur.rsplit("/", 1)[0]
+            anc = entries.get(cur)
+            if anc is not None and anc[0] != "tree":
+                anc_obstructed = True
+                break
+        if anc_obstructed:
+            mismatched.append(delta.path)
+            continue
+        entry = entries.get(delta.path)
+        if delta.before is None:
+            if entry is not None:
+                mismatched.append(delta.path)
+        else:
+            if entry is None or entry[0] != "blob" or fetched[entry[2]] != delta.before:
+                mismatched.append(delta.path)
+            else:
+                base_modes[delta.path] = entry[1]
+
+    if mismatched:
+        sample = ", ".join(sorted(mismatched)[:5])
+        raise Error(
+            f"SVN source BASE differs from current baseline ({baseline[:12]}) for: {sample}; "
+            f"run 'svnwt sync' (and 'svnwt update <worktree>' if targeting an existing worktree) first"
+        )
+    return base_modes

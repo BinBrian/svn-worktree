@@ -65,7 +65,7 @@ class PatchExchangeTests(SvnwtTestCase):
         self.assertEqual(states[added], "added")
         self.assertEqual(states["app.txt"], "modified")
 
-    def test_wt_base_extraction_and_svn_to_wt_unstaged_overlap_leave_target_unchanged(self):
+    def test_wt_base_extraction_and_svn_to_wt_dirty_target_rejected_leaving_target_unchanged(self):
         wt = self.initialize()
         svn_dir = self.project.config.svn_path
         (wt / "app.txt").write_bytes(b"from a\n")
@@ -74,14 +74,14 @@ class PatchExchangeTests(SvnwtTestCase):
         head = git(wt, "rev-parse", "HEAD").decode().strip()
         self.assertEqual(extract(self.project, "a", base=head), b"")
 
-        # Unstaged overlap in target worktree leaves target untouched when merging from svn.
+        # Dirty target worktree is rejected upfront and left untouched when merging from svn.
         self.project.create("b")
         target = self.project.workspace("b")
         (svn_dir / "app.txt").write_bytes(b"from svn\n")
         (target / "app.txt").write_bytes(b"existing target work\n")
         before = snapshot(target)
-        rej = merge(self.project, "svn", "b")
-        self.assertEqual(rej["status"], "incomplete")
+        with self.assertRaisesRegex(Error, "uncommitted or untracked changes"):
+            merge(self.project, "svn", "b")
         self.assertEqual(snapshot(target), before)
         (target / "app.txt").write_bytes(b"first\nsecond\nthird\n")
         ok = merge(self.project, "svn", "b")
@@ -182,8 +182,8 @@ class PatchExchangeTests(SvnwtTestCase):
         (wt / "app.txt").write_bytes(b"valuable staged content\n")
         git(wt, "add", "app.txt")
         (wt / "app.txt").write_bytes(original)
-        res = merge(self.project, "svn", "a")
-        self.assertEqual(res["status"], "incomplete")
+        with self.assertRaisesRegex(Error, "uncommitted or untracked changes"):
+            merge(self.project, "svn", "a")
         self.assertEqual((wt / "app.txt").read_bytes(), original)
         self.assertEqual(git(wt, "show", ":app.txt"), b"valuable staged content\n")
 
@@ -198,18 +198,20 @@ class PatchExchangeTests(SvnwtTestCase):
         self.assertEqual(res["files"], ["brand_new.txt"])
         self.assertEqual((wt / "brand_new.txt").read_bytes(), b"new inside outer git\n")
 
-    def test_switched_svn_allows_extract_to_wt_but_refuses_apply_to_svn(self):
+    def test_switched_svn_allows_diff_but_refuses_merge_in_both_directions(self):
         wt = self.initialize()
         other_branch = (self.root / "repository").as_uri() + "/other-branch"
         svn(self.root, "copy", self.url, other_branch, "-m", "create other branch")
         svn_dir = self.project.config.svn_path
         svn(svn_dir, "switch", other_branch)
         (svn_dir / "app.txt").write_bytes(b"other branch edit\n")
-        # Extracting a matching text diff from a switched SVN WC into a worktree is allowed.
-        res = merge(self.project, "svn", "a")
-        self.assertEqual(res["files"], ["app.txt"])
-        self.assertEqual((wt / "app.txt").read_bytes(), b"other branch edit\n")
-        # Writing back to a switched SVN WC still checks configured URL.
+        # Read-only diff svn still extracts local edits from a switched SVN WC.
+        raw = extract(self.project, "svn")
+        self.assertIn(b"+other branch edit", raw)
+        # Merging across a switched SVN WC is refused in both directions.
+        with self.assertRaisesRegex(Error, "SVN working copy URL differs"):
+            merge(self.project, "svn", "a")
+        self.assertEqual((wt / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
         svn(svn_dir, "revert", "app.txt")
         with self.assertRaisesRegex(Error, "SVN working copy URL differs"):
             merge(self.project, "a", "svn")
@@ -460,7 +462,8 @@ class PatchExchangeTests(SvnwtTestCase):
         with mock_patch("svnwt.patch._verify_generated_patch", wraps=_verify_generated_patch) as spy_ver:
             res_back = merge(self.project, "svn", "b")
             self.assertEqual(res_back["status"], "applied")
-            self.assertEqual(spy_ver.call_count, 1)
+            # svn -> worktree uses native Git commit-tree + cherry-pick directly, skipping synthetic unified patches.
+            self.assertEqual(spy_ver.call_count, 0)
 
 
 if __name__ == "__main__":

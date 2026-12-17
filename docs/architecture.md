@@ -22,12 +22,12 @@
 
 - **用户空间彼此隔离**：主工作副本保持原生 SVN 形态，独立承担日常开发、紧急修复、联调部署与正式提交；各 worktree 拥有独立工作区、暂存区与分支（共享底层 Git 对象），按“一任务一 worktree”隔离多线任务与并发 Coding Agent。
 - **内部设施与用户空间隔离**：`.svnwt/` 由工具独占维护，基线同步仅更新内部基线仓库，共享本地忽略规则通过 `svnwt ignore` 管理并托管渲染至 `.svnwt/repo/.git/info/exclude`。差异合并过程中的拒绝、跳过、冲突或中断仅作用于目标工作区，`.svnwt/` 状态保持完好。
-- **充分自治与必要保护**：不以目标工作区完全干净或基线完全一致作为差异传递的普遍前提；但对数据丢失风险（路径越界、嵌套 `.git`/`.svn` 误删、已计划删除/替换的目录或目标文件被静默恢复、External 身份错配、不支持的二进制/属性变更）保持严格拒绝。
+- **充分自治与必要保护**：原生 `svn` 主工作副本始终允许保留无关或重叠的本地未提交修改（不要求全局干净或全局单版本）；跨边界 `merge` 要求参与的 worktree 已对齐最新本地基线（`W == R`），且 `svn -> worktree` 要求目标 worktree 工作区干净、受影响路径的 SVN `BASE` 与当前基线一致；对数据丢失风险（路径越界、嵌套 `.git`/`.svn` 误删、已计划删除/替换的目录或目标文件被静默恢复、External 身份错配、不支持的二进制/属性变更）保持严格拒绝。
 
 ### 4. 差异传递与差异解决分离
 
 - `svnwt` 负责差异提取、路径映射、必要数据安全校验、调用目标端原生工具及如实报告结果；冲突解决、备份、撤销、验证与正式提交完全交由操作者与原生 VCS。
-- 允许 SVN 与 Git 保留各自原生能力边界：`svnwt merge` 仅跨越 SVN/Git 边界传递差异（`worktree -> svn` 调用原生 `svn patch`，`svn -> worktree` 调用原生 `git apply --3way`）；直接 `worktree -> worktree` 合并显式拒绝，各 worktree 共享 `.svnwt/repo` 与本地 `svnwt/<name>` 分支，worktree 间协作请直接使用原生 Git（如 `git merge svnwt/<source>`、`git cherry-pick`），或用 `svnwt diff <source>` 导出净差异。
+- 允许 SVN 与 Git 保留各自原生能力边界：`svnwt merge` 仅跨越 SVN/Git 边界传递差异且要求参与 worktree 已对齐当前本地基线（`worktree -> svn` 调用原生 `svn patch`，`svn -> worktree` 在局部核验来源身份与 `BASE == R` 后调用原生 `git cherry-pick --no-commit`）；直接 `worktree -> worktree` 合并显式拒绝，各 worktree 共享 `.svnwt/repo` 与本地 `svnwt/<name>` 分支，worktree 间协作请直接使用原生 Git（如 `git merge svnwt/<source>`、`git cherry-pick`），或用 `svnwt diff <source>` 导出净差异。
 - 差异传递不追求跨工作副本事务原子性，但必须如实区分未写入拒绝（`rejected`）、全部应用（`applied`）、Git 原生冲突（`conflicted`）与部分完成/拒绝/跳过/异常（`incomplete`）。
 
 ### 5. 映射仅存在于边界
@@ -67,7 +67,7 @@ Project/
 - **目录与特殊节点**：支持目录型 External 自动发现（含多级目录与嵌套 External）；文件型 External、符号链接（`svn:special`）、Git 子模块/嵌套 `.git`、纯空目录、SVN 目录删除及单次补丁内文件/目录同名互换均超出首版范围。
 - **元数据与重命名**：SVN 属性、复制/移动历史及权限变更暂未纳入首版（涉及已有文件属性的内容交换保守拒绝）；worktree 文件重命名按删除加新增迁移。
 - **路径与平台**：Windows 下涉及 `svn` 的路径与参数限 ASCII（仅涉及 Git worktree 的操作支持 UTF-8 中文路径）；完整跨平台验证与复杂认证环境以 CI 矩阵和实际环境为准。
-- **原生差异行为**：`svnwt merge` 仅支持跨 SVN/Git 边界传递（`worktree -> worktree` 显式拒绝，退出码 `1`，应使用原生 Git）。`worktree -> svn` 沿用 `svn patch` 原生行为（不具备三方合并，不登记 SVN 原生 `C` 状态，遇拒写 `.svnpatch.rej` 并由 `svnwt` 显式汇报与返回非 0 退出码）；`svn -> worktree` 沿用 `git apply --3way` 原生行为（注入 SVN 前像 blob、更新暂存区并在冲突时登记 Git `UU`/`AA` 状态、返回退出码 `3`）。
+- **原生差异行为**：`svnwt merge` 仅支持跨 SVN/Git 边界传递且要求参与 worktree 已对齐当前本地基线（`worktree -> worktree` 显式拒绝，退出码 `1`，应使用原生 Git；`--base` 仅保留于 `svnwt diff`）。`worktree -> svn` 沿用 `svn patch` 原生行为（不具备三方合并，不登记 SVN 原生 `C` 状态，遇拒写 `.svnpatch.rej` 并由 `svnwt` 显式汇报与返回非 0 退出码）；`svn -> worktree` 要求目标 worktree 工作区干净且局部核验受影响路径的 SVN `BASE` 与当前基线一致，随后通过一次性临时索引构造基于基线的提交并执行原生 `git cherry-pick --no-commit`（暂存变更并在冲突时登记 Git `UU`/`AA`/`modify_delete` 状态、返回退出码 `3`）。`svnwt create <name> [--sync] [--from-svn [--path ...]]` 支持同步后建仓或直接将选定 SVN 改动迁入新建 worktree。
 
 环境配置说明：SVN 默认沿用现有客户端配置并以非交互方式运行；需指定独立配置目录时设置环境变量 `SVNWT_SVN_CONFIG_DIR`（Windows 沙箱本地测试可设为 `NUL`）。
 

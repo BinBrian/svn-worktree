@@ -215,7 +215,7 @@ class BaselineSyncTests(SvnwtTestCase):
         self.assertFalse(self.project.meta.exists())
 
     def test_init_and_sync_with_at_sign_in_svn_url(self):
-        at_url = (self.root / "repository").as_uri() + "/v@beta"
+        at_url = self.url.rsplit("/", 1)[0] + "/v@beta"
         svn(self.root, "mkdir", at_url + "@", "-m", "branch with at sign")
         at_proj = self.root / "at-project"
         at_proj.mkdir()

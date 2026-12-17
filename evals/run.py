@@ -444,7 +444,7 @@ def _check_deterministic(expected, before, after, trace=None):
                     bool(b_entry.get("head")) and b_entry.get("head") == a_entry.get("head") and old_refs == refs
                 )
             if "staged" in b_entry and "staged" in a_entry:
-                # git apply --3way stages only the transferred files; disallow staging or unstaging anything outside expected["files"].
+                # git cherry-pick --no-commit stages only the transferred files; disallow staging or unstaging anything outside expected["files"].
                 b_lines = set(b_entry["staged"].splitlines())
                 a_lines = set(a_entry["staged"].splitlines())
                 changed_staged_paths = {

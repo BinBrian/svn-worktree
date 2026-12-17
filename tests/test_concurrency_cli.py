@@ -64,6 +64,10 @@ class ConcurrencyAndCliTests(SvnwtTestCase):
         git(wt, "commit", "--allow-empty", "-m", "orphan")
         with self.assertRaisesRegex(Error, "--base"):
             extract(self.project, "feat")
+        for source, target in (("feat", "svn"), ("svn", "feat")):
+            with self.assertRaisesRegex(Error, "history diverged") as raised:
+                merge(self.project, source, target, dry_run=True)
+            self.assertNotIn("--base", str(raised.exception))
         doc = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "doctor"]))
         self.assertTrue(doc["ok"])
 

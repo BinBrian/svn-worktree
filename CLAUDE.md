@@ -26,7 +26,7 @@
 实现须保持以下约束：
 
 - 内部只有 `.svnwt/repo` 一份基线工作文件，SVN 与 Git 在同一目录维护各自元数据。由 `svn update` 原地更新，再由 Git 暂存和记录快照。
-- 版本控制能力优先复用 SVN/Git CLI：`svnwt merge` 仅跨越 SVN/Git 边界（`worktree -> svn` 调用原生 `svn patch`，`svn -> worktree` 调用原生 `git apply --3way`；直接 `worktree -> worktree` 显式拒绝，由用户在目标 worktree 内使用原生 Git 如 `git merge svnwt/<source>` / `git cherry-pick`）。不引入临时 SVN 仓库、不仿真冲突语义、不建 Git 虚拟对象库/索引沙箱、不自动翻译 `svn:ignore`；运行时不依赖 `svnadmin`。
+- 版本控制能力优先复用 SVN/Git CLI：`svnwt merge` 仅跨越 SVN/Git 边界且要求参与的 worktree 已对齐最新本地基线（`worktree -> svn` 调用原生 `svn patch`；`svn -> worktree` 要求目标 worktree 工作区干净，局部核验受影响路径的来源身份及 SVN `BASE` 与当前基线字节一致后，通过一次性临时索引构造基于基线的提交并调用原生 `git cherry-pick --no-commit`；直接 `worktree -> worktree` 显式拒绝，由用户在目标 worktree 内使用原生 Git 如 `git merge svnwt/<source>` / `git cherry-pick`）。`svnwt create` 支持 `--sync` 及 `--from-svn [--path ...]` 将原生 SVN 选定改动直接迁入新建 worktree。`--base` 仅保留于只读 `svnwt diff`。不引入临时 SVN 仓库、不仿真冲突语义、不建 `--dry-run` 虚拟对象库/索引沙箱、不自动翻译 `svn:ignore`；运行时不依赖 `svnadmin`。
 - External 在 worktree 中作为普通目录。来源清单由工具自动发现，只用于 SVN/Git 边界；worktree 的 Git 历史独立演进，不建立逐提交的 SVN Revision 对应关系。
 - Git 始终排除所有层级的 `.svn`，包括强制暂存时。本地共享忽略规则仅通过 `svnwt ignore` 显式管理并托管渲染至 `.svnwt/repo/.git/info/exclude`；忽略规则仅控制可见性，不授权删除文件。
 - 配置的原生 SVN 工作副本（CLI 空间名 `svn`）和各 worktree 是用户开发空间。基线同步只操作内部 repo，保留用户已有修改、暂存内容及正在进行的 Git 操作。

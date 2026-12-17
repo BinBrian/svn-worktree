@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 
 A local Git Worktree extension for SVN working copies, exposed via the `svnwt` CLI.
 
-Keep your native SVN working copy as an autonomous workspace for everyday edits, review and commits, isolate parallel tasks and AI coding agents in local Git worktrees, and transfer UTF-8 text deltas across the SVN/Git boundary using native `svn patch` (`worktree -> svn`) and `git apply --3way` (`svn -> worktree`).
+Keep your native SVN working copy as an autonomous workspace for everyday edits, review and commits, isolate parallel tasks and AI coding agents in local Git worktrees, and transfer UTF-8 text deltas across the SVN/Git boundary using native `svn patch` (`worktree -> svn`) and native `git cherry-pick --no-commit` (`svn -> worktree`).
 
 ![svn-worktree architecture](docs/architecture.svg)
 
@@ -51,17 +51,20 @@ svn status && svn diff
 svn commit -m "feat: implement feature-a"
 ```
 
-**CLI compatibility change** — An SVN preview with rejected hunks, skipped paths or unconfirmed results now returns `incomplete` and exits **1** (previously 0). Check `dry_run`, `status` and `groups` before continuing. An SVN preview can say `applied` without writing. A Git preview returns `planned` after read-only checks and cannot predict conflicts.
+**CLI contract** — Every `svnwt merge` requires the participating worktree to be aligned with the current local baseline (`svnwt update <name>` first); `--base` is supported only on read-only `svnwt diff`. An SVN preview with rejected hunks, skipped paths or unconfirmed results returns `incomplete` and exits **1**. Check `dry_run`, `status` and `groups` before continuing. An SVN preview can say `applied` without writing. A Git preview returns `planned` after read-only checks and cannot predict conflicts.
 
-When transferring from SVN, review any `warnings` about the source URL, repository UUID or External layout. These warnings allow cross-branch transfers. Git conflicts alone exit 3. A concurrent execution failure produces `incomplete` and exits 1 while retaining known conflicts. After Ctrl+C (exit 130), inspect the available group results and the target before retrying.
+When transferring from SVN (`svnwt merge svn <worktree>` or `svnwt create <name> --from-svn`), the target worktree must be clean and `svnwt` verifies that the affected SVN paths match the current baseline's URL, repository UUID, External layout, and `BASE` content (unrelated mixed-revision files in SVN do not block transfer). Git conflicts alone (`UU`/`AA`/`modify_delete`) exit 3. A concurrent execution failure produces `incomplete` and exits 1 while retaining known conflicts. After Ctrl+C (exit 130), inspect the available group results and the target before retrying.
+
+SVN transfers keep the selected paths even when the target branch has renamed a file or directory. An edit to a renamed file can produce a modify/delete conflict at its original path. Check `status`, `files` and `groups` for both `merge` and `create --from-svn`. After an `incomplete` result, inspect the worktree and staged changes before retrying. The new worktree may already exist.
 
 Both directions match `--path` using the source workspace's case rules and keep the original spelling. Before writing to SVN, `svnwt` rejects local property edits on affected files, unresolved property conflicts on those files or their ancestors, and unverified deletions. If actual deletions differ from the plan, inspect `reason` and `groups` before retrying. Only newly confirmed reject files appear in `reject_files`.
 
 Additional lifecycle commands:
 
+- `svnwt create <name> [--sync] [--from-svn [--path <rel>...]]` — create a worktree at the current baseline (optionally syncing first), or fork selected local SVN edits directly into a new worktree so you can revert those paths in native SVN.
 - `svnwt ignore list | add <pattern>... | remove <pattern>...` — explicitly manage shared local Git exclude rules across worktrees without creating `.gitignore` files.
 - `svnwt update <name> --continue | --abort` — complete or abort an active baseline merge cleanly (operates directly on native Git `MERGE_HEAD` when it targets a valid newer baseline commit; refuses non-baseline branches, and never modifies `MERGE_MSG`).
-- `svnwt merge svn <worktree>` — transfer UTF-8 text deltas from the native SVN working copy into a Git worktree via native `git apply --3way` (exit code `3` when Git registers native `UU` conflicts). `svnwt merge` only crosses the SVN/Git boundary (`<worktree> -> svn` and `svn -> <worktree>`); because all worktrees share `.svnwt/repo` and their local `svnwt/<name>` branches, use native Git (e.g. `git merge svnwt/<source>`, `git cherry-pick`) between worktrees, or export uncommitted/path-scoped net deltas with `svnwt diff <source>`.
+- `svnwt merge svn <worktree>` — transfer UTF-8 text deltas from the native SVN working copy into a clean, baseline-aligned Git worktree via native `git cherry-pick --no-commit` (exit code `3` when Git registers native `UU`/`AA`/`modify_delete` conflicts). `svnwt merge` only crosses the SVN/Git boundary (`<worktree> -> svn` and `svn -> <worktree>`); because all worktrees share `.svnwt/repo` and their local `svnwt/<name>` branches, use native Git (e.g. `git merge svnwt/<source>`, `git cherry-pick`) between worktrees, or export uncommitted/path-scoped net deltas with `svnwt diff <source>`.
 
 > **State schema note**: Current `.svnwt/state.json` uses schema `4` (no automatic legacy schema compatibility). If you encounter a schema mismatch on an existing project, preserve `.svnwt/` and its Git history and use a matching `svnwt` version or a verified migration instead of deleting `.svnwt/`.
 

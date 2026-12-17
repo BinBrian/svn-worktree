@@ -534,8 +534,8 @@ class Project:
             raise Error(f"Unknown workspace: {name}")
         return contained(self.config.root, entry["path"])
 
-    def create(self, name):
-        state = self.state()
+    def validate_new_worktree(self, name, state=None):
+        state = self.state() if state is None else state
         if not _valid_worktree_name(name):
             raise Error("Use a non-reserved workspace name containing letters, digits, _ or -")
         if name in state["worktrees"]:
@@ -544,10 +544,19 @@ class Project:
         contained(self.config.root, path.relative_to(self.config.root))
         if path.exists():
             raise Error("Workspace path already exists")
+        return path
+
+    def create(self, name, *, sync=False):
+        state = self.state()
+        path = self.validate_new_worktree(name, state)
+        if sync:
+            self.sync(state)
+        baseline = state["baseline"]
         branch = "svnwt/" + name
-        git(self.repo, "worktree", "add", "-b", branch, str(path), state["baseline"], progress=True)
-        state["worktrees"][name] = {"path": path.relative_to(self.config.root).as_posix(), "branch": branch, "base": state["baseline"]}
+        git(self.repo, "worktree", "add", "-b", branch, str(path), baseline, progress=True)
+        state["worktrees"][name] = {"path": path.relative_to(self.config.root).as_posix(), "branch": branch, "base": baseline}
         self.store(state)
+        return baseline
 
     def remove(self, name):
         path = self.workspace(name)
@@ -587,7 +596,8 @@ class Project:
             git(root, "merge-base", "--is-ancestor", recorded, "HEAD", no_optional_locks=True)
         except Error as exc:
             raise Error(
-                f"Workspace history diverged from recorded base {recorded[:12]}; pass --base <commit> to choose a comparison point"
+                f"Workspace history diverged from recorded base {recorded[:12]}; "
+                "switch to a branch containing the recorded baseline"
             ) from exc
         latest = state["baseline"]
         if recorded == latest:
@@ -599,7 +609,7 @@ class Project:
         ]
         if len(candidates) > 1:
             raise Error(
-                "Multiple merge-bases found between HEAD and baseline; pass --base <commit> to choose a comparison point"
+                "Multiple merge-bases found between HEAD and baseline; inspect the worktree history"
             )
         if not candidates or candidates[0] == recorded:
             return recorded
@@ -613,9 +623,42 @@ class Project:
         except Error as exc:
             raise Error(
                 f"Baseline manifest for merged base {merged[:12]} is missing or corrupted ({exc}); "
-                f"run 'svnwt doctor' or pass --base <commit> to choose a comparison point"
+                "run 'svnwt doctor'"
             ) from exc
         return merged
+
+    def assert_clean_worktree(self, name, path):
+        self.assert_no_git_operation(path)
+        unmerged = [rec for rec in git(path, "ls-files", "-u", "-z", no_optional_locks=True).split(b"\0") if rec]
+        if unmerged:
+            raise Error(f"Target worktree '{name}' has unresolved Git conflicts; resolve them before merging")
+        hidden = [
+            record.decode("utf-8", "replace")
+            for record in git(path, "ls-files", "-v", "-z", no_optional_locks=True).split(b"\0")
+            if record and not record.startswith(b"H ")
+        ]
+        if hidden:
+            sample = ", ".join(item[2:] if len(item) > 2 else item for item in hidden[:5])
+            raise Error(
+                f"Target worktree '{name}' has assume-unchanged or skip-worktree index flags ({sample}); "
+                f"clear index flags before merging"
+            )
+        if git(path, "status", "--porcelain", "--untracked-files=all", no_optional_locks=True):
+            raise Error(
+                f"Target worktree '{name}' has uncommitted or untracked changes; "
+                f"commit or preserve local changes before merging"
+            )
+
+    def assert_aligned_baseline(self, name, state=None):
+        state = self.state() if state is None else state
+        base = self.effective_base(name, state)
+        latest = state["baseline"]
+        if base != latest:
+            raise Error(
+                f"Worktree '{name}' base ({base[:12]}) is behind current baseline ({latest[:12]}); "
+                f"run 'svnwt update {name}' before merging"
+            )
+        return latest
 
     def _finish_baseline_update(self, name, path, state, target_baseline):
         self.assert_no_git_operation(path)

@@ -48,12 +48,13 @@
   - `git status --porcelain` 与 `git diff-index` 看不到 `assume-unchanged` / `skip-worktree` 隐藏修改，导致 `remove` 静默丢失本地改动或 `diff`/`merge --path` 静默漏传修改；
   - 独立嵌套的 `.git` / `.svn` / `.svnwt` 仓库目录可能位于外层 Git 已跟踪目录内而不出现在未跟踪/忽略清单中，直接 `remove` 会永久删除嵌套仓库历史；
   - 历史性空合并（`MERGE_HEAD` 存在但工作区干净）、游离 `HEAD` 或用户自发 `git merge`（含 `git merge main`）易在 `update`/`remove` 中误操作；
-  - 目标 Git worktree 受影响路径若存在二进制或非 UTF-8 文件/暂存 blob 违反文本契约；正式 `git apply --3way` 启动后若靠 `git status --porcelain` 比较猜测未改动并误报为 `rejected`，会掩盖潜在副作用。
+  - 目标 Git worktree 受影响路径若存在二进制或非 UTF-8 已提交 blob 违反文本契约；正式 `git cherry-pick --no-commit` 启动后若靠 `git status --porcelain` 比较猜测未改动并误报为 `rejected`，会掩盖潜在副作用。
 - **防护实现**（[files.py](../src/svnwt/files.py)、[project.py](../src/svnwt/project.py)、[patch.py](../src/svnwt/patch.py)）：
   - `remove` 在删除前检查双向 worktree 元数据归属、`git worktree lock`、`git ls-files -v -z` 非 `H ` 标记、具名分支 `symbolic-ref`、全量 `--ignored` 文件及进行中 Git 操作，并调用 `assert_no_nested_vcs()` 无跟随遍历整棵待删目录，拦截任何嵌套 `.git`/`.svn`/`.svnwt` 或不可读目录。
-  - `extract_deltas()` 在调用 `git diff-index` 前即按选定路径检查 `git ls-files -v -z`，拦截来源端 `assume-unchanged` / `skip-worktree` 隐藏修改；`_apply_patch_to_worktree()`（仅用于 `svn -> worktree`）先检查受影响目标路径是否为已有目录障碍（`target_path.is_dir()`，早于 `git ls-files` 防止 `:(literal)<dir>` 穿透子目录）与父路径非目录障碍，再针对受影响路径完成目标大小写别名检查（逐段缓存 `os.scandir` 且非缺失 `OSError` 失败关闭 + 受影响顶层路径前缀的 `git ls-files` 索引拼写检查，覆盖索引与磁盘大小写分歧）、隐藏索引/物理缺失检查与目标 UTF-8 文本检查，并通过 `git ls-files -u -z` 阶段编号直接归类新增冲突（零全盘 `git status` 调用）。
+  - `extract_deltas()` 在调用 `git diff-index` 前即按选定路径检查 `git ls-files -v -z`，拦截来源端 `assume-unchanged` / `skip-worktree` 隐藏修改；`svn -> worktree` 先在 `_check_target()` 要求目标 worktree 合法注册、工作区完全干净（无进行中操作、无未合并项、无隐藏索引标记、无未提交/未跟踪改动）且已对齐当前本地基线（`W == R`），再通过 `verify_source_matches_baseline()` 局部核验受影响路径的 External 身份/拓扑及 SVN `BASE` 字节与当前基线 `R` 一致，随后在 `apply_to_worktree()` 检查受影响目标路径无磁盘/索引大小写碰撞、无目录/父路径障碍、无本地忽略文件冲突且目标已提交索引 blob 为有效 UTF-8 文本，正式应用通过一次性临时索引构造基于 `R` 的提交并调用原生 `git cherry-pick --no-commit`（绝不触碰 `.svnwt/repo` 工作树及主 `.git/index`），最后通过 `git ls-files -u -z` 阶段编号归类新增冲突。`create --from-svn` 在创建 worktree 前额外核验基线树大小写碰撞与非空匹配，前置失败绝不创建分支或目录。
   - `update` 遇冲突时保留原生 Git `MERGE_HEAD` 与 `MERGE_MSG`（不篡改 `MERGE_MSG`，也不在 `state.json` 保存易漂移的 `pending_update`）；`update --continue` / `--abort` 以原生 `MERGE_HEAD` 为唯一真相源，校验其为单提交、属于基线祖先链（`merge-base --is-ancestor`）、晚于记录 `base` 且具备有效清单，拒绝接管用户业务分支合并，`--continue` 使用 `--cleanup=strip` 并精准推进 `base` 到实际合入的基线提交。
-  - `merge` 显式追踪写入启动状态：进入原生 `git apply --3way` 或 `svn patch` 后的任何非冲突失败、异常或临时目录清理失败一律保守归类为 `incomplete` 并保留已完成分组结果，不使用状态码启发式误报为 `rejected`。
+  - 仅传 `merge.renames=false` 时，Git 仍可能将选中的旧路径改写到目标分支的新路径，甚至覆盖新目录下的本地忽略文件。传递时显式设置 `merge.renames=false`、`merge.directoryRenames=false` 及 `--strategy=recursive -Xno-renames`。写后按原始路径复核暂存与冲突范围，出现选区外路径时报告 `incomplete`。回归用例须同时检查忽略文件的内容及 `git reset --merge` 后的现场。
+  - `merge` 从构造临时提交或执行正式 `svn patch` 开始记录写入，`create --from-svn` 从创建 worktree 开始记录。此后的任何非冲突失败、异常或临时目录清理失败一律保守归类为 `incomplete` 并保留已完成分组结果，不使用状态码启发式误报为 `rejected`。
 
 ## 5. 项目发现与内部元数据完整性
 
@@ -70,7 +71,7 @@
 
 - 路径筛选和安全检查共享 `PathSelection`。大小写折叠只用于匹配，传递保留原始拼写。用 `Src` 和 `SrcExtra` 验证目录边界，避免读取后再次按严格拼写过滤。
 - SVN 以预期文件和通知核对覆盖情况。独立的拒绝片段、跳过、冲突统计或缺失通知均不能判定全部成功。未知数量保持未知。
-- Git 刷新失败阻止正式应用。仅原生冲突返回 `conflicted`，同时存在执行错误时保留冲突并报告 `incomplete`。异常和中断沿用同一份分组记录。
+- `svn -> worktree` 与 `create --from-svn` 局部核验受影响路径的 SVN `BASE` 与当前基线 `R` 字节一致、目标 worktree 干净且对齐 `R`。仅原生冲突返回 `conflicted`（识别并排除 `cherry-pick` 冲突预期行 `error: could not apply <commit>...`），同时存在其他执行错误时保留冲突并报告 `incomplete`。异常和中断沿用同一份分组记录。
 - Git 来源在大小写不敏感时给 literal pathspec 加 `icase`，使隐藏状态检查和补丁范围一致。两个原生输出流均纳入错误判定。
 - SVN 的工作属性列表可能因本地删除而为空。检查目标文件属性状态和祖先属性冲突，避免覆盖本地修改。删除范围在预检和正式输出中分别核对。历史拒绝文件不能作为本次拒绝的证据。
 

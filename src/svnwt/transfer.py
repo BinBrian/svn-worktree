@@ -127,6 +127,6 @@ def record_release_failure(result, exc):
         result["status"] = "incomplete"
     if isinstance(exc, KeyboardInterrupt):
         result["interrupted"] = True
-    note = f"Lock release failed after merge: {str(exc) or type(exc).__name__}"
+    note = f"Lock release failed after {result.get('operation', 'merge')}: {str(exc) or type(exc).__name__}"
     result["reason"] = "; ".join(filter(None, (result.get("reason"), note)))
     return result

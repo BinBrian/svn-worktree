@@ -19,18 +19,19 @@
 
 ### P0 防止静默漏传和误报成功
 
+- [x] **按选定路径传入 Git**。目标分支的文件或目录改名不得重定向写入。验证同名忽略文件在应用和撤销后内容不变，出现计划外暂存或冲突路径时报告 `incomplete`。
 - [x] **统一 SVN 来源的路径匹配规则**。安全检查和差异筛选采用相同的大小写语义，并在读取内容前过滤。在大小写不敏感的文件系统上，`Src/Login.py` 有改动时，`svnwt diff svn --path src` 和 `svnwt merge svn feature-a --path src` 都应选中该文件，保留原始拼写。覆盖大小写敏感环境和相邻目录，避免扩大选择范围。
 - [x] **保守判定 SVN 补丁结果**。即使原生退出码为 `0`，仅有 `rejected hunk`、`Skipped` 或表明存在冲突的摘要也应报告 `incomplete`，正式应用返回非零退出码。保留可确认的路径和拒绝文件，明细缺失时说明无法确认，不输出“0 个拒绝、0 个跳过”。无需仿真完整的 SVN 输出格式。
 
 ### P1 保留执行错误和中断现场
 
-- [x] **检查 Git 索引刷新结果**。区分 `git update-index --unmerged --refresh` 的正常工作区差异与执行失败。无关修改不应阻断传递，真正的刷新失败应保留诊断、报告 `rejected`，且不得启动 `git apply --3way`。
+- [x] **保留 Git 写入阶段的结果**。迁入已有 worktree 前核验工作区干净。从临时提交构造开始，清理失败、索引锁错误或状态查询失败均保留分组并报告 `incomplete`。`create --from-svn` 从开始创建 worktree 起保留同样的记录。
 - [x] **区分单纯冲突与伴随错误的冲突**。仅确认原生冲突时返回 `conflicted`（退出码 `3`）。若另有执行错误或无法确认其余结果，返回 `incomplete`（退出码 `1`），同时保留已知冲突明细和错误信息。
 - [x] **在 Ctrl+C 中断后尽量输出结构化结果**。正式应用期间捕获中断时，保留退出码 `130`，输出 `incomplete` JSON。以主树和 External A 已完成、B 执行中、C 尚未启动为例，保留前两组结果，明确 B 结果未确认，C 标为 `not_run`。仅使用当前进程掌握的信息，不引入持久化事务或自动回滚。
 
 ### P2 澄清来源和预演语义
 
-- [x] **提示 SVN 反向传递的来源身份**。在 `svn -> worktree` 正式应用前及预演时，对照目标基线清单，提示主树及受影响 External 的 URL、仓库 UUID 等身份差异或无法核实的情况。覆盖同仓库不同分支，避免把单纯的版本差异当作来源错配。
+- [x] **核验 SVN 反向传递的来源身份**。在 `svn -> worktree` 正式应用前及预演时，对照目标基线清单，拒绝主树及受影响 External 的 URL、仓库 UUID 等身份不符或无法核实的情况。覆盖同仓库不同分支，避免把单纯的版本差异当作来源错配。
 - [x] **明确预演状态与退出码的含义**。核对 CLI、文档和 Agent 指引对 `dry_run`、`status` 与退出码的解释。SVN 预演有拒绝、跳过或无法确认的结果时，`incomplete` 的退出码由 `0` 改为 `1`。Git 的 `planned` 仅表示只读检查通过。脚本不得仅凭退出码 `0` 推断已写入或正式应用必定成功。
 
 ### 复审补充验收
@@ -71,10 +72,11 @@
 
 | 能力 | 最终契约 |
 | --- | --- |
-| `worktree -> svn`（`merge <wt> svn`） | 原生 `svn patch`（按 WC / External 分组直接应用，接受 `.svnpatch.rej` 与跳过项，显式报告并返回非 0 退出码） |
-| `svn -> worktree`（`merge svn <wt>`） | 原生 `git apply --3way`（注入 SVN 前像 blob，Git 原生登记 `UU`/`AA` 冲突，退出码 `3`） |
+| `worktree -> svn`（`merge <wt> svn`） | 要求 `W == R`；原生 `svn patch`（按 WC / External 分组直接应用，接受 `.svnpatch.rej` 与跳过项，显式报告并返回非 0 退出码） |
+| `svn -> worktree`（`merge svn <wt>`） | 要求 `W == R`、目标 worktree 干净、局部核验受影响路径 `BASE == R`；临时索引构提交 + 原生 `git cherry-pick --no-commit`（Git 原生登记 `UU`/`AA`/`modify_delete` 冲突，退出码 `3`） |
+| `create --from-svn` | `svnwt create <name> [--sync] [--from-svn [--path ...]]`：前置校验非空与局部 `BASE == R` 后建仓并直接迁入选定 SVN 改动 |
 | `worktree -> worktree` | `svnwt merge` 显式拒绝（`status: "rejected"`，退出码 `1`）；各 worktree 共享 `.svnwt/repo` 与本地 `svnwt/<name>` 分支，直接使用原生 Git（`git merge svnwt/<source>`、`git cherry-pick`）或 `svnwt diff <source>` |
-| `--dry-run` | SVN 侧调用原生 `svn patch --dry-run`；Git 侧返回只读执行计划与必要检查（不建虚拟对象库或索引沙箱） |
+| `--dry-run` | SVN 侧调用原生 `svn patch --dry-run`；Git 侧返回只读执行计划与必要检查（零对象库/索引写入，不建预演沙箱） |
 | 忽略规则 | 仅保留显式 `svnwt ignore list / add / remove`（持久化于 `.svnwt/state.json`，托管渲染 `.git/info/exclude`） |
 | `update` 闭环 | 保留 `svnwt update <name> --continue / --abort` |
 | 结果语义 | 简化为 `applied` / `conflicted` / `rejected` / `incomplete`（及 Git 预演 `planned`） |

@@ -10,9 +10,9 @@ from unittest.mock import patch as mock_patch
 
 from svnwt.cli import EXIT_CONFLICT, main as cli_main
 from svnwt.files import _scan_dir_case_map
-from svnwt.git_apply import _find_hidden_index_targets
 from svnwt.patch import (
     _validate_delta_paths,
+    create_from_svn,
     extract,
     merge,
 )
@@ -68,7 +68,7 @@ class Git3WayMergeTests(SvnwtTestCase):
 
         (wt_a / "app.txt").write_bytes(b"first-from-a\nsecond\nthird\n")
         git(wt_a, "add", "app.txt")
-        (wt_a / "remove.txt").write_bytes(b"unrelated unstaged edit\n")
+        git(wt_a, "commit", "-m", "non-overlapping edit in a")
 
         # Set old mtime on all loose objects and verify --dry-run touches NOTHING (not even object mtimes!).
         obj_root = self.project.repo / ".git" / "objects"
@@ -91,152 +91,188 @@ class Git3WayMergeTests(SvnwtTestCase):
         self.assertEqual(mtimes_before, mtimes_after)
         self.assertEqual(wt_index.read_bytes(), index_before)
 
-        # Real merge combines both lines via git apply --3way and preserves unrelated unstaged remove.txt.
+        # Real merge combines both lines cleanly via native git cherry-pick --no-commit.
         out = merge(self.project, "svn", "a")
         self.assertEqual(out["status"], "applied")
         self.assertEqual(out["conflicts"], [])
         self.assertEqual((wt_a / "app.txt").read_bytes(), b"first-from-a\nsecond\nthird-from-svn\n")
         self.assertEqual(git(wt_a, "show", ":app.txt"), b"first-from-a\nsecond\nthird-from-svn\n")
-        self.assertEqual((wt_a / "remove.txt").read_bytes(), b"unrelated unstaged edit\n")
+        self.assertFalse(self.project._git_path(wt_a, "CHERRY_PICK_HEAD").exists())
+        self.assertTrue(self.project.doctor()["ok"])
 
-    def test_svn_source_unsynced_base_blob_and_uu_conflict_exit_3(self):
+    def test_baseline_alignment_and_local_svn_base_match_and_no_merge_base_flag(self):
         wt_a = self.initialize()
         svn_dir = self.project.config.svn_path
-        # Advance remote SVN and update ONLY native svn WC so BASE blob is not in .svnwt/repo/.git/objects.
+
+        # 1) `merge --base` is no longer accepted by CLI (only `diff --base` exists).
+        bad_flag = self._run_cli("merge", "a", "svn", "--base", "HEAD")
+        self.assertEqual(bad_flag.returncode, 2)
+
+        # 2) Local SVN BASE == R check:
+        # Advance remote SVN on `app.txt` ONLY and update native svn WC (without running `svnwt sync`).
         (self.seed / "app.txt").write_bytes(b"line1\nunsynced-svn-base\nline3\nline4\n")
-        svn(self.seed, "commit", "-m", "unsynced svn base")
+        svn(self.seed, "commit", "-m", "unsynced svn base on app.txt")
         svn(svn_dir, "update")
         (svn_dir / "app.txt").write_bytes(b"line1\nsvn-local-edit\nline3\nline4\n")
+        (svn_dir / "libs" / "lib.txt").write_bytes(b"lib edit with matching BASE\n")
 
-        (wt_a / "app.txt").write_bytes(b"line1\nwt-local-edit\nline3\nline4\n")
+        # Affected file `app.txt` has BASE != R -> rejected upfront (both dry-run and real merge).
+        for dry in (True, False):
+            cli_args = ("merge", "svn", "a", "--path", "app.txt", "--dry-run") if dry else ("merge", "svn", "a", "--path", "app.txt")
+            res = self._run_cli(*cli_args)
+            self.assertEqual(res.returncode, 1)
+            payload = json.loads(res.stdout.decode("ascii"))
+            self.assertEqual(payload["status"], "rejected")
+            self.assertIn("SVN source BASE differs from current baseline", payload["reason"])
+            self.assertIn("app.txt", payload["reason"])
+
+        # Unrelated file `libs/lib.txt` whose BASE still equals R succeeds even though svn root is at a newer revision!
+        ok_unmodified_base = merge(self.project, "svn", "a", paths=["libs/lib.txt"])
+        self.assertEqual(ok_unmodified_base["status"], "applied")
+        self.assertEqual((wt_a / "libs" / "lib.txt").read_bytes(), b"lib edit with matching BASE\n")
+        git(wt_a, "reset", "--hard", "HEAD")
+        svn(svn_dir, "revert", "libs/lib.txt")
+
+        # 3) W == R enforcement on BOTH `worktree -> svn` and `svn -> worktree`:
+        self.project.sync()
+        for cmd in (
+            ("merge", "a", "svn", "--dry-run"),
+            ("merge", "a", "svn"),
+            ("merge", "svn", "a", "--dry-run"),
+            ("merge", "svn", "a"),
+        ):
+            res = self._run_cli(*cmd)
+            self.assertEqual(res.returncode, 1, cmd)
+            payload = json.loads(res.stdout.decode("ascii"))
+            self.assertEqual(payload["status"], "rejected")
+            self.assertIn("behind current baseline", payload["reason"])
+            self.assertIn("svnwt update a", payload["reason"])
+
+        # Once `a` updates to latest baseline R, `svn -> a` with `app.txt` succeeds cleanly!
+        self.project.update("a")
+        ok_after_update = merge(self.project, "svn", "a", paths=["app.txt"])
+        self.assertEqual(ok_after_update["status"], "applied")
+        self.assertEqual((wt_a / "app.txt").read_bytes(), b"line1\nsvn-local-edit\nline3\nline4\n")
+
+    def test_committed_uu_aa_modify_delete_identical_and_dirty_target_guards(self):
+        wt_a = self.initialize()
+        svn_dir = self.project.config.svn_path
+
+        # 1) Dirty target worktree (unstaged, staged, untracked, unstaged delete, skip-worktree) rejected upfront.
+        (svn_dir / "app.txt").write_bytes(b"first\nsecond-svn\nthird\n")
+
+        # Unstaged edit
+        (wt_a / "remove.txt").write_bytes(b"unrelated unstaged\n")
+        for dry in (True, False):
+            cli_args = ("merge", "svn", "a", "--dry-run") if dry else ("merge", "svn", "a")
+            res = self._run_cli(*cli_args)
+            self.assertEqual(res.returncode, 1)
+            payload = json.loads(res.stdout.decode("ascii"))
+            self.assertEqual(payload["status"], "rejected")
+            self.assertIn("uncommitted or untracked changes", payload["reason"])
+        git(wt_a, "checkout", "--", "remove.txt")
+
+        # Untracked file
+        (wt_a / "scratch.txt").write_bytes(b"untracked\n")
+        with self.assertRaisesRegex(Error, "uncommitted or untracked changes"):
+            merge(self.project, "svn", "a")
+        (wt_a / "scratch.txt").unlink()
+
+        # Unstaged deletion
+        (wt_a / "app.txt").unlink()
+        before_del = snapshot(wt_a)
+        for dry in (True, False):
+            cli_args = ("merge", "svn", "a", "--dry-run") if dry else ("merge", "svn", "a")
+            res = self._run_cli(*cli_args)
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(json.loads(res.stdout.decode("ascii"))["status"], "rejected")
+        self.assertEqual(snapshot(wt_a), before_del)
+        git(wt_a, "checkout", "--", "app.txt")
+
+        # skip-worktree hidden index flag
+        git(wt_a, "update-index", "--skip-worktree", "app.txt")
+        with self.assertRaisesRegex(Error, "skip-worktree"):
+            merge(self.project, "svn", "a")
+        git(wt_a, "update-index", "--no-skip-worktree", "app.txt")
+
+        # 2) Committed conflicting edit on app.txt -> native UU conflict (exit 3), repeatable rejection, clean reset --merge.
+        (wt_a / "app.txt").write_bytes(b"first\nsecond-wt\nthird\n")
         git(wt_a, "add", "app.txt")
+        git(wt_a, "commit", "-m", "conflicting edit in a")
 
-        # Dry-run writes zero objects and returns planned.
-        objs_before = {p for p in (self.project.repo / ".git" / "objects").rglob("*") if p.is_file()}
-        dry = self._run_cli("merge", "svn", "a", "--dry-run")
-        self.assertEqual(dry.returncode, 0, dry.stderr)
-        self.assertEqual(json.loads(dry.stdout.decode("ascii"))["status"], "planned")
-        self.assertEqual({p for p in (self.project.repo / ".git" / "objects").rglob("*") if p.is_file()}, objs_before)
-
-        # Actual merge registers native UU conflict and returns EXIT_CONFLICT (3).
-        res = self._run_cli("merge", "svn", "a")
-        self.assertEqual(res.returncode, EXIT_CONFLICT, res.stderr)
-        out = json.loads(res.stdout.decode("ascii"))
-        self.assertEqual(out["status"], "conflicted")
-        self.assertEqual(out["conflicts"], [{"path": "app.txt", "type": "content"}])
+        res_uu = self._run_cli("merge", "svn", "a")
+        self.assertEqual(res_uu.returncode, EXIT_CONFLICT, res_uu.stderr)
+        out_uu = json.loads(res_uu.stdout.decode("ascii"))
+        self.assertEqual(out_uu["status"], "conflicted")
+        self.assertEqual(out_uu["conflicts"], [{"path": "app.txt", "type": "content"}])
         self.assertIn(b"UU app.txt", git(wt_a, "status", "--porcelain"))
-        self.assertEqual(git(wt_a, "show", ":1:app.txt"), b"line1\nunsynced-svn-base\nline3\nline4\n")
         commit_res = subprocess.run(["git", "commit", "-m", "blocked"], cwd=wt_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertNotEqual(commit_res.returncode, 0)
 
-        # Pre-existing unrelated UU conflict on app.txt does NOT pollute a clean merge on remove.txt.
-        # svn -> worktree injects ONLY distinct non-None `delta.before` blobs (never `after` or adds).
-        (svn_dir / "remove.txt").write_bytes(b"clean remove edit\n")
-        (svn_dir / "brand_new_svn.txt").write_bytes(b"brand new from svn\n")
-        svn(svn_dir, "add", "brand_new_svn.txt")
-        with mock_patch("svnwt.git_apply.git", wraps=git) as spy_git:
-            clean_other = merge(self.project, "svn", "a", paths=["remove.txt", "brand_new_svn.txt"])
-        self.assertEqual(clean_other["status"], "applied")
-        self.assertEqual(clean_other["conflicts"], [])
-        hash_calls = [c for c in spy_git.call_args_list if "hash-object" in c.args]
-        self.assertEqual(len(hash_calls), 1)
-        self.assertEqual(hash_calls[0].kwargs["data"], b"remove me\n")
+        # Repeating merge onto conflicted worktree is rejected upfront.
+        repeat = self._run_cli("merge", "svn", "a")
+        self.assertEqual(repeat.returncode, 1)
+        rep_json = json.loads(repeat.stdout.decode("ascii"))
+        self.assertEqual(rep_json["status"], "rejected")
+        self.assertIn("unresolved Git conflicts", rep_json["reason"])
 
-    def test_aa_conflict_unstaged_overlap_delete_modify_and_repeat_conflict_rejection(self):
-        wt_a = self.initialize()
-        svn_dir = self.project.config.svn_path
+        git(wt_a, "reset", "--merge")
+        self.assertEqual(git(wt_a, "status", "--porcelain"), b"")
 
-        # 1) Both sides add same file -> AA conflict (exit code 3).
+        # 3) Identical change committed in wt_a and edited in svn -> clean applied (exit 0).
+        (svn_dir / "app.txt").write_bytes(b"first\nsecond-wt\nthird\n")
+        ok_same = merge(self.project, "svn", "a", paths=["app.txt"])
+        self.assertEqual(ok_same["status"], "applied")
+        self.assertEqual(ok_same["conflicts"], [])
+        svn(svn_dir, "revert", "app.txt")
+
+        # 4) Both sides add same file -> AA conflict (exit 3).
         (svn_dir / "both.txt").write_bytes(b"from svn\n")
         svn(svn_dir, "add", "both.txt")
         (wt_a / "both.txt").write_bytes(b"from a\n")
         git(wt_a, "add", "both.txt")
-        res_aa = self._run_cli("merge", "svn", "a")
+        git(wt_a, "commit", "-m", "add both.txt in a")
+        res_aa = self._run_cli("merge", "svn", "a", "--path", "both.txt")
         self.assertEqual(res_aa.returncode, EXIT_CONFLICT, res_aa.stderr)
         out_aa = json.loads(res_aa.stdout.decode("ascii"))
         self.assertEqual(out_aa["status"], "conflicted")
         self.assertEqual(out_aa["conflicts"], [{"path": "both.txt", "type": "add_add"}])
-        git(wt_a, "rm", "-f", "both.txt")
+        git(wt_a, "reset", "--merge")
         svn(svn_dir, "revert", "both.txt")
         (svn_dir / "both.txt").unlink(missing_ok=True)
 
-        # 2) Unstaged overlap on app.txt + clean edit on remove.txt -> formal apply started and failed,
-        # so svnwt conservatively reports `incomplete` (never guessing `rejected` from porcelain status) while leaving target untouched.
-        (svn_dir / "app.txt").write_bytes(b"first\nsecond-svn\nthird\n")
-        (svn_dir / "remove.txt").write_bytes(b"remove-from-svn\n")
-        (wt_a / "app.txt").write_bytes(b"first\nunstaged-a\nthird\n")
-        before_a = snapshot(wt_a)
-        before_porcelain = git(wt_a, "status", "--porcelain")
-        res_rej = self._run_cli("merge", "svn", "a", "--path", "app.txt", "--path", "remove.txt")
-        self.assertEqual(res_rej.returncode, 1)
-        out_rej = json.loads(res_rej.stdout.decode("ascii"))
-        self.assertEqual(out_rej["status"], "incomplete")
-        self.assertEqual(git(wt_a, "status", "--porcelain"), before_porcelain)
-        self.assertEqual(snapshot(wt_a), before_a)
-        # Native git stderr must NOT be duplicated in CLI stderr output.
-        self.assertEqual(res_rej.stderr.decode("utf-8", "replace").count("does not match index"), 1)
-
-        # 3) delete/modify -> formal git apply fails cleanly (exit code 1, status `incomplete`), target untouched.
-        git(wt_a, "checkout", "--", "app.txt")
-        svn(svn_dir, "revert", "remove.txt")
+        # 5) SVN deletes remove.txt while wt_a committed edit to remove.txt -> native modify_delete conflict (exit 3).
         svn(svn_dir, "delete", "remove.txt")
         (wt_a / "remove.txt").write_bytes(b"modified in a\n")
         git(wt_a, "add", "remove.txt")
-        git(wt_a, "commit", "-m", "modify remove.txt")
+        git(wt_a, "commit", "-m", "modify remove.txt in a")
         res_dm = self._run_cli("merge", "svn", "a", "--path", "remove.txt")
-        self.assertEqual(res_dm.returncode, 1)
-        self.assertEqual(json.loads(res_dm.stdout.decode("ascii"))["status"], "incomplete")
-        self.assertEqual((wt_a / "remove.txt").read_bytes(), b"modified in a\n")
+        self.assertEqual(res_dm.returncode, EXIT_CONFLICT, res_dm.stderr)
+        out_dm = json.loads(res_dm.stdout.decode("ascii"))
+        self.assertEqual(out_dm["status"], "conflicted")
+        self.assertEqual(out_dm["conflicts"], [{"path": "remove.txt", "type": "modify_delete"}])
+        git(wt_a, "reset", "--merge")
         svn(svn_dir, "revert", "remove.txt")
 
-        # 4) Unstaged deletion in target rejected in pre-check for both dry-run and real apply.
-        (wt_a / "app.txt").unlink()
-        before_del = snapshot(wt_a)
-        dry_del = self._run_cli("merge", "svn", "a", "--path", "app.txt", "--dry-run")
-        self.assertEqual(dry_del.returncode, 1)
-        self.assertEqual(json.loads(dry_del.stdout.decode("ascii"))["status"], "rejected")
-        self.assertFalse((wt_a / "app.txt").exists())
-        real_del = self._run_cli("merge", "svn", "a", "--path", "app.txt")
-        self.assertEqual(real_del.returncode, 1)
-        self.assertEqual(json.loads(real_del.stdout.decode("ascii"))["status"], "rejected")
-        self.assertEqual(snapshot(wt_a), before_del)
-
-        # 5) Repeating merge onto already-conflicted UU file is caught in pre-check -> `rejected`.
-        git(wt_a, "checkout", "--", "app.txt")
-        (wt_a / "app.txt").write_bytes(b"first\nconflicting-a\nthird\n")
-        git(wt_a, "add", "app.txt")
-        self.assertEqual(self._run_cli("merge", "svn", "a", "--path", "app.txt").returncode, EXIT_CONFLICT)
-        repeat = self._run_cli("merge", "svn", "a", "--path", "app.txt")
-        self.assertEqual(repeat.returncode, 1)
-        self.assertEqual(json.loads(repeat.stdout.decode("ascii"))["status"], "rejected")
-
     def test_post_apply_status_failure_reports_incomplete_never_rejected(self):
-        # Once git apply --3way runs and mutates the target, a failure while inspecting
+        # Once git cherry-pick runs and mutates the target, a failure while inspecting
         # final status MUST report `incomplete` (never `rejected`) and preserve affected `files`!
         wt_a = self.initialize()
         svn_dir = self.project.config.svn_path
 
         (svn_dir / "app.txt").write_bytes(b"written to a\n")
 
-        from svnwt import git_apply as patch_mod
-        real_unmerged = patch_mod._git_unmerged_paths
-        calls = {"n": 0}
-
-        def fail_second_unmerged(root):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise Error("simulated post-apply git unmerged inspection failure")
-            return real_unmerged(root)
-
-        with mock_patch("svnwt.git_apply._git_unmerged_paths", side_effect=fail_second_unmerged):
+        with mock_patch(
+            "svnwt.git_apply._git_unmerged_paths",
+            side_effect=Error("simulated post-apply git unmerged inspection failure"),
+        ):
             res = merge(self.project, "svn", "a")
         self.assertEqual(res["status"], "incomplete")
         self.assertEqual(res["files"], ["app.txt"])
         self.assertIn("simulated post-apply git unmerged inspection failure", res["reason"])
-        # Confirm target really was modified by git apply before the status error occurred.
         self.assertEqual((wt_a / "app.txt").read_bytes(), b"written to a\n")
 
-    def test_source_assume_unchanged_explicit_path_and_target_guards_and_dir_case_collision(self):
+    def test_source_assume_unchanged_parent_obstruction_case_collision_and_batch_chunking(self):
         wt_a = self.initialize()
         svn_dir = self.project.config.svn_path
 
@@ -257,25 +293,19 @@ class Git3WayMergeTests(SvnwtTestCase):
         git(wt_a, "checkout", "--", "app.txt", "remove.txt")
         svn(svn_dir, "revert", "remove.txt")
 
-        # Target hidden index flags & parent file obstructions rejected upfront.
-        (svn_dir / "app.txt").write_bytes(b"svn edit\n")
-        git(wt_a, "update-index", "--skip-worktree", "app.txt")
-        rej_sw = merge(self.project, "svn", "a", paths=["app.txt"])
-        self.assertEqual(rej_sw["status"], "rejected")
-        self.assertIn("skip-worktree", rej_sw["reason"])
-        git(wt_a, "update-index", "--no-skip-worktree", "app.txt")
-
-        # Parent path obstructed by regular file in target worktree -> rejected upfront.
-        svn(svn_dir, "revert", "app.txt")
+        # Parent path obstructed by committed regular file in target worktree -> rejected upfront.
         (svn_dir / "parent_obs").mkdir()
         (svn_dir / "parent_obs" / "child.txt").write_bytes(b"inside dir in svn\n")
         svn(svn_dir, "add", "parent_obs")
         (wt_a / "parent_obs").write_bytes(b"plain file in wt\n")
+        git(wt_a, "add", "parent_obs")
+        git(wt_a, "commit", "-m", "add regular file parent_obs")
         for dry in (True, False):
             rej_parent = merge(self.project, "svn", "a", paths=["parent_obs/child.txt"], dry_run=dry)
             self.assertEqual(rej_parent["status"], "rejected")
             self.assertIn("parent path is obstructed", rej_parent["reason"])
-        (wt_a / "parent_obs").unlink()
+        git(wt_a, "rm", "parent_obs")
+        git(wt_a, "commit", "-m", "remove parent_obs")
         svn(svn_dir, "revert", "-R", "parent_obs")
         (svn_dir / "parent_obs" / "child.txt").unlink()
         (svn_dir / "parent_obs").rmdir()
@@ -285,22 +315,21 @@ class Git3WayMergeTests(SvnwtTestCase):
             with self.assertRaisesRegex(Error, "Case-colliding directory paths"):
                 _validate_delta_paths(wt_a, ["Folder/a.txt", "folder/b.txt"], is_svn=False)
 
-        # 220 long relative paths (>37,000 chars) chunk safely without WinError 206.
-        long_paths = [f"{'d' * 40}/{'s' * 40}/{'p' * 40}/file_{i:04d}_{'x' * 35}.txt" for i in range(220)]
-        flagged, missing = _find_hidden_index_targets(wt_a, long_paths)
-        self.assertEqual(flagged, [])
-        self.assertEqual(missing, [])
+        # Comma/space filename transfers cleanly via 3-arg --cacheinfo.
+        (svn_dir / "a,b space.txt").write_bytes(b"comma and space\n")
+        svn(svn_dir, "add", "a,b space.txt")
+        res_special = merge(self.project, "svn", "a", paths=["a,b space.txt"])
+        self.assertEqual(res_special["status"], "applied")
+        self.assertEqual((wt_a / "a,b space.txt").read_bytes(), b"comma and space\n")
 
-    def test_target_directory_obstruction_rejected_before_git_ls_files_and_lock_release_preserves_rejected(self):
-        # P1-2 regression: target worktree has directory `foo/` (including tracked binary `foo/binary.dat` or text/untracked)
-        # and incoming `svn -> wt` adds file `foo` -> MUST reject upfront as directory obstruction BEFORE `git ls-files`!
+    def test_target_directory_obstruction_and_ignored_file_and_lock_release_preserves_rejected(self):
         wt_a = self.initialize()
         svn_dir = self.project.config.svn_path
 
         (svn_dir / "foo").write_bytes(b"incoming file named foo\n")
         svn(svn_dir, "add", "foo")
 
-        # Case 1: target worktree has directory `foo/` containing a tracked binary file `foo/binary.dat`.
+        # Case 1: target worktree has committed directory `foo/` containing tracked binary `foo/binary.dat`.
         (wt_a / "foo").mkdir()
         (wt_a / "foo" / "binary.dat").write_bytes(b"\x00\x01\x02binary-inside-dir")
         git(wt_a, "add", "foo/binary.dat")
@@ -343,35 +372,28 @@ class Git3WayMergeTests(SvnwtTestCase):
         self.assertIn("Lock release failed", lock_payload["reason"])
         self.assertEqual(snapshot(wt_a), before_bin_dir)
 
-        # Case 2: target worktree has directory `foo/` containing untracked + tracked text files only.
+        # Case 2: local ignored file colliding with incoming SVN add is rejected upfront without overwriting it.
         git(wt_a, "rm", "foo/binary.dat")
-        (wt_a / "foo").mkdir(exist_ok=True)
-        (wt_a / "foo" / "tracked.txt").write_bytes(b"tracked text\n")
-        git(wt_a, "add", "foo/tracked.txt")
-        git(wt_a, "commit", "-m", "replace with text inside foo")
-        (wt_a / "foo" / "untracked.txt").write_bytes(b"untracked text\n")
-
-        before_txt_dir = snapshot(wt_a)
+        git(wt_a, "commit", "-m", "remove foo dir")
+        self.project.ignore_add(["foo"])
+        (wt_a / "foo").write_bytes(b"precious local ignored foo\n")
         for dry in (True, False):
-            res_txt = merge(self.project, "svn", "a", dry_run=dry)
-            self.assertEqual(res_txt["status"], "rejected")
-            self.assertIn("obstructed by a directory", res_txt["reason"])
-        self.assertEqual(snapshot(wt_a), before_txt_dir)
+            res_ign = merge(self.project, "svn", "a", dry_run=dry)
+            self.assertEqual(res_ign["status"], "rejected")
+            self.assertIn("local ignored file", res_ign["reason"])
+        self.assertEqual((wt_a / "foo").read_bytes(), b"precious local ignored foo\n")
 
     def test_scan_dir_case_map_fails_closed_on_permission_error_and_ignores_missing(self):
         wt_a = self.initialize()
         svn_dir = self.project.config.svn_path
 
-        # Missing directory and regular file return empty map cleanly.
         self.assertEqual(_scan_dir_case_map(wt_a / "no_such_dir", {}), {})
         self.assertEqual(_scan_dir_case_map(wt_a / "app.txt", {}), {})
 
-        # PermissionError from os.scandir MUST fail closed with Error (never silently return {}).
         with mock_patch("svnwt.files.os.scandir", side_effect=PermissionError("access denied")):
             with self.assertRaisesRegex(Error, r"Cannot inspect directory for case collisions.*access denied"):
                 _scan_dir_case_map(wt_a, {})
 
-        # End-to-end merge("svn", "a") on case-insensitive target also fails closed on PermissionError.
         (svn_dir / "app.txt").write_bytes(b"svn edit\n")
         real_scandir = os.scandir
 
@@ -415,6 +437,7 @@ class Git3WayMergeTests(SvnwtTestCase):
         # Unresolved UU conflict in source b blocks extracting b, while unrelated --path succeeds.
         (wt_b / "app.txt").write_bytes(b"first\nfrom-b\nthird\n")
         git(wt_b, "add", "app.txt")
+        git(wt_b, "commit", "-m", "conflicting commit in b")
         self.assertEqual(self._run_cli("merge", "svn", "b").returncode, EXIT_CONFLICT)
         svn(svn_dir, "revert", "app.txt")
         (wt_b / "remove.txt").write_bytes(b"clean b edit\n")
@@ -424,14 +447,16 @@ class Git3WayMergeTests(SvnwtTestCase):
         self.assertEqual(ok["status"], "applied")
         self.assertEqual((svn_dir / "remove.txt").read_bytes(), b"clean b edit\n")
 
-    def test_git_target_binary_or_non_utf8_affected_file_rejected_while_unrelated_binary_allowed(self):
+    def test_git_target_binary_or_non_utf8_committed_affected_file_rejected_while_unrelated_binary_allowed(self):
         wt_a = self.initialize()
         svn_dir = self.project.config.svn_path
 
         (svn_dir / "app.txt").write_bytes(b"first\nfrom-svn\nthird\n")
 
-        # 1) Binary NUL bytes on disk at affected target path -> rejected before writing (dry-run & formal).
+        # 1) Committed binary NUL bytes at affected target path -> rejected before writing (dry-run & formal).
         (wt_a / "app.txt").write_bytes(b"bin\x00data\n")
+        git(wt_a, "add", "app.txt")
+        git(wt_a, "commit", "-m", "commit binary app.txt")
         before_bin = snapshot(wt_a)
         for dry in (True, False):
             res_m = merge(self.project, "svn", "a", dry_run=dry)
@@ -439,36 +464,27 @@ class Git3WayMergeTests(SvnwtTestCase):
             self.assertIn("Binary", res_m["reason"])
         self.assertEqual(snapshot(wt_a), before_bin)
 
-        # 2) Invalid UTF-8 bytes on disk at affected target path -> rejected before writing.
+        # 2) Committed invalid UTF-8 bytes at affected target path -> rejected before writing.
         (wt_a / "app.txt").write_bytes(b"\xff\xfe\xfd\n")
+        git(wt_a, "add", "app.txt")
+        git(wt_a, "commit", "-m", "commit non-utf8 app.txt")
         before_utf8 = snapshot(wt_a)
         res_utf8 = merge(self.project, "svn", "a")
         self.assertEqual(res_utf8["status"], "rejected")
         self.assertIn("UTF-8", res_utf8["reason"])
         self.assertEqual(snapshot(wt_a), before_utf8)
 
-        # 3) Binary blob staged in target index while working tree file is valid text -> rejected before writing.
-        (wt_a / "app.txt").write_bytes(b"staged\x00binary\n")
-        git(wt_a, "add", "app.txt")
-        (wt_a / "app.txt").write_bytes(b"first\nsecond\nthird\n")
-        before_staged = snapshot(wt_a)
-        res_staged = merge(self.project, "svn", "a")
-        self.assertEqual(res_staged["status"], "rejected")
-        self.assertIn("Binary", res_staged["reason"])
-        self.assertEqual(snapshot(wt_a), before_staged)
-
-        # 4) Unrelated binary file (binary.dat) in target worktree does NOT interfere with merging app.txt.
-        git(wt_a, "reset", "--hard", "HEAD")
+        # 3) Unrelated committed binary file (binary.dat) in target worktree does NOT interfere with merging app.txt.
+        git(wt_a, "reset", "--hard", self.project.state()["baseline"])
         (wt_a / "binary.dat").write_bytes(b"\x00\x01\x02\x03modified-binary")
+        git(wt_a, "add", "binary.dat")
+        git(wt_a, "commit", "-m", "modify unrelated binary")
         res_ok = merge(self.project, "svn", "a")
         self.assertEqual(res_ok["status"], "applied")
         self.assertEqual((wt_a / "app.txt").read_bytes(), b"first\nfrom-svn\nthird\n")
         self.assertEqual((wt_a / "binary.dat").read_bytes(), b"\x00\x01\x02\x03modified-binary")
 
-    def test_git_target_clean_dir_case_collision_and_zero_full_git_status_calls(self):
-        # 1) Clean committed `Folder/keep.txt` in target worktree + incoming `folder/new.txt` from SVN MUST reject upfront
-        #    on case-insensitive targets (never polluting .git/index with split-case directories!).
-        # 2) Git merge runs ZERO `git status` commands.
+    def test_git_target_clean_dir_case_collision(self):
         (self.seed / "Folder").mkdir()
         (self.seed / "Folder" / "keep.txt").write_bytes(b"keep\n")
         svn(self.seed, "add", "Folder")
@@ -493,13 +509,12 @@ class Git3WayMergeTests(SvnwtTestCase):
                 self.assertIn("case-alias collision", res["reason"])
                 self.assertIn("Folder", res["reason"])
         self.assertEqual(snapshot(wt_a), before_a)
-        # Index contains only Folder/keep.txt (no split-case folder/new.txt!).
         tracked = {p.decode("utf-8") for p in git(wt_a, "ls-files", "-z").split(b"\0") if p}
         self.assertIn("Folder/keep.txt", tracked)
         self.assertNotIn("folder/new.txt", tracked)
 
-        # Even when disk dir is renamed to lowercase `folder` while .git/index still records
-        # `Folder/keep.txt` (`git status` empty on Windows), incoming `folder/new.txt` MUST still reject upfront!
+        # Even when disk dir is renamed to lowercase `folder` while .git/index still records `Folder/keep.txt`,
+        # incoming `folder/new.txt` MUST still reject upfront!
         tmp_rename = wt_a / "_folder_case_tmp"
         (wt_a / "Folder").rename(tmp_rename)
         tmp_rename.rename(wt_a / "folder")
@@ -517,20 +532,98 @@ class Git3WayMergeTests(SvnwtTestCase):
             (wt_a / "folder").rename(tmp_rename)
             tmp_rename.rename(wt_a / "Folder")
 
-        # Verify clean Git merge invokes zero `git status` commands.
-        (svn_dir / "app.txt").write_bytes(b"first\nno-status-scan\nthird\n")
-        git_subcommands = []
-        real_git = git
+        # create --from-svn MUST also catch baseline case-alias collision BEFORE creating the worktree!
+        with mock_patch("svnwt.git_apply.is_case_insensitive", return_value=True):
+            with self.assertRaisesRegex(Error, "Case-alias collision.*worktree was not created"):
+                create_from_svn(self.project, "case-bad", paths=["folder/new.txt"])
+        self.assertNotIn("case-bad", self.project.state()["worktrees"])
+        self.assertFalse((self.project.config.worktrees / "case-bad").exists())
 
-        def spy_git(cwd, *args, **kwargs):
-            if args:
-                git_subcommands.append(args[0])
-            return real_git(cwd, *args, **kwargs)
+    def test_create_sync_and_from_svn_workflow_and_preflight_guards(self):
+        self.initialize()
+        svn_dir = self.project.config.svn_path
 
-        with mock_patch("svnwt.git_apply.git", side_effect=spy_git):
-            ok_res = merge(self.project, "svn", "a", paths=["app.txt"])
-        self.assertEqual(ok_res["status"], "applied")
-        self.assertNotIn("status", git_subcommands)
+        # 1) --path without --from-svn is rejected cleanly without creating a worktree.
+        bad_path = self._run_cli("create", "nope", "--path", "app.txt")
+        self.assertEqual(bad_path.returncode, 1)
+        self.assertIn("--path can only be used with --from-svn", bad_path.stderr.decode("utf-8", "replace"))
+        self.assertNotIn("nope", self.project.state()["worktrees"])
+
+        # 2) --from-svn with zero matching SVN changes rejects BEFORE creating any worktree or branch.
+        empty_res = self._run_cli("create", "empty-wt", "--from-svn")
+        self.assertEqual(empty_res.returncode, 1)
+        self.assertEqual(json.loads(empty_res.stdout)["status"], "rejected")
+        self.assertIn("No SVN changes matched", empty_res.stderr.decode("utf-8", "replace"))
+        self.assertNotIn("empty-wt", self.project.state()["worktrees"])
+        self.assertFalse((self.project.config.worktrees / "empty-wt").exists())
+
+        # 3) --from-svn with --path transfers ONLY selected edits (M, A, D, External) while leaving other server edits untouched.
+        (svn_dir / "app.txt").write_bytes(b"parked edit for urgent split\n")
+        (svn_dir / "new_from_svn.txt").write_bytes(b"brand new file\n")
+        svn(svn_dir, "add", "new_from_svn.txt")
+        svn(svn_dir, "delete", "remove.txt")
+        (svn_dir / "libs" / "lib.txt").write_bytes(b"stay in server\n")
+        (svn_dir / "local_untracked.txt").write_bytes(b"untracked stays\n")
+
+        # Typo in --path matches 0 changes -> rejects without creating worktree.
+        typo_res = self._run_cli("create", "typo-wt", "--from-svn", "--path", "no_such_file.txt")
+        self.assertEqual(typo_res.returncode, 1)
+        self.assertIn("No SVN changes matched", typo_res.stderr.decode("utf-8", "replace"))
+        self.assertNotIn("typo-wt", self.project.state()["worktrees"])
+
+        created = self._run_cli(
+            "create", "urgent", "--from-svn",
+            "--path", "app.txt", "--path", "new_from_svn.txt", "--path", "remove.txt",
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        payload = json.loads(created.stdout.decode("ascii"))
+        self.assertEqual(payload["workspace"], "urgent")
+        self.assertEqual(payload["operation"], "create")
+        self.assertTrue(payload["from_svn"])
+        self.assertEqual(payload["status"], "applied")
+        self.assertEqual(payload["files"], ["app.txt", "new_from_svn.txt", "remove.txt"])
+
+        wt_urgent = self.project.workspace("urgent")
+        self.assertEqual((wt_urgent / "app.txt").read_bytes(), b"parked edit for urgent split\n")
+        self.assertEqual((wt_urgent / "new_from_svn.txt").read_bytes(), b"brand new file\n")
+        self.assertFalse((wt_urgent / "remove.txt").exists())
+        # Unselected server edits and untracked files remain untouched in server and omitted from urgent.
+        self.assertEqual((wt_urgent / "libs" / "lib.txt").read_bytes(), b"lib v1\n")
+        self.assertFalse((wt_urgent / "local_untracked.txt").exists())
+        self.assertEqual((svn_dir / "libs" / "lib.txt").read_bytes(), b"stay in server\n")
+        self.assertEqual((svn_dir / "local_untracked.txt").read_bytes(), b"untracked stays\n")
+
+        # 4) --from-svn rejects BEFORE creating worktree when affected file BASE != R,
+        #    and `--sync --from-svn` syncs baseline first so creation + transfer succeed!
+        svn(svn_dir, "revert", "-R", ".")
+        (svn_dir / "new_from_svn.txt").unlink(missing_ok=True)
+        (self.seed / "app.txt").write_bytes(b"remote r3 base\n")
+        svn(self.seed, "commit", "-m", "advance app.txt to r3")
+        svn(svn_dir, "update")
+        (svn_dir / "app.txt").write_bytes(b"r3 local edit\n")
+
+        drift_res = self._run_cli("create", "drift-wt", "--from-svn", "--path", "app.txt")
+        self.assertEqual(drift_res.returncode, 1)
+        self.assertIn("SVN source BASE differs from current baseline", drift_res.stderr.decode("utf-8", "replace"))
+        self.assertNotIn("drift-wt", self.project.state()["worktrees"])
+        self.assertFalse((self.project.config.worktrees / "drift-wt").exists())
+
+        synced_res = self._run_cli("create", "synced-wt", "--sync", "--from-svn", "--path", "app.txt")
+        self.assertEqual(synced_res.returncode, 0, synced_res.stderr)
+        synced_payload = json.loads(synced_res.stdout.decode("ascii"))
+        self.assertEqual(synced_payload["files"], ["app.txt"])
+        self.assertEqual(synced_payload["baseline"], self.project.state()["baseline"])
+        wt_synced = self.project.workspace("synced-wt")
+        self.assertEqual((wt_synced / "app.txt").read_bytes(), b"r3 local edit\n")
+
+        # 5) Plain `create --sync` (without --from-svn) advances baseline and creates clean worktree.
+        (self.seed / "fresh.txt").write_bytes(b"fresh remote\n")
+        svn(self.seed, "add", "fresh.txt")
+        svn(self.seed, "commit", "-m", "add fresh.txt")
+        plain_sync = self._run_cli("create", "plain-synced", "--sync")
+        self.assertEqual(plain_sync.returncode, 0, plain_sync.stderr)
+        self.assertEqual((self.project.workspace("plain-synced") / "fresh.txt").read_bytes(), b"fresh remote\n")
+        self.assertTrue(self.project.doctor()["ok"])
 
 
 if __name__ == "__main__":
