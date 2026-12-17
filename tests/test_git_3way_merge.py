@@ -513,24 +513,18 @@ class Git3WayMergeTests(SvnwtTestCase):
         self.assertIn("Folder/keep.txt", tracked)
         self.assertNotIn("folder/new.txt", tracked)
 
-        # Even when disk dir is renamed to lowercase `folder` while .git/index still records `Folder/keep.txt`,
-        # incoming `folder/new.txt` MUST still reject upfront!
-        tmp_rename = wt_a / "_folder_case_tmp"
-        (wt_a / "Folder").rename(tmp_rename)
-        tmp_rename.rename(wt_a / "folder")
-        try:
-            with mock_patch("svnwt.git_apply.is_case_insensitive", return_value=True):
-                for dry in (True, False):
-                    res_idx = merge(self.project, "svn", "a", paths=["folder/new.txt"], dry_run=dry)
-                    self.assertEqual(res_idx["status"], "rejected")
-                    self.assertIn("case-alias collision", res_idx["reason"])
-                    self.assertIn("Folder", res_idx["reason"])
-            tracked_after = {p.decode("utf-8") for p in git(wt_a, "ls-files", "-z").split(b"\0") if p}
-            self.assertIn("Folder/keep.txt", tracked_after)
-            self.assertNotIn("folder/new.txt", tracked_after)
-        finally:
-            (wt_a / "folder").rename(tmp_rename)
-            tmp_rename.rename(wt_a / "Folder")
+        # Isolate the real Git index check. A physical case-only rename makes
+        # the worktree dirty on Linux and prevents reaching this guard.
+        with mock_patch("svnwt.git_apply.is_case_insensitive", return_value=True), \
+                mock_patch("svnwt.git_apply._find_disk_case_collision", return_value=None):
+            for dry in (True, False):
+                res_idx = merge(self.project, "svn", "a", paths=["folder/new.txt"], dry_run=dry)
+                self.assertEqual(res_idx["status"], "rejected")
+                self.assertIn("case-alias collision", res_idx["reason"])
+                self.assertIn("Folder", res_idx["reason"])
+        tracked_after = {p.decode("utf-8") for p in git(wt_a, "ls-files", "-z").split(b"\0") if p}
+        self.assertEqual(tracked_after, tracked)
+        self.assertEqual(snapshot(wt_a), before_a)
 
         # create --from-svn MUST also catch baseline case-alias collision BEFORE creating the worktree!
         with mock_patch("svnwt.git_apply.is_case_insensitive", return_value=True):

@@ -22,6 +22,8 @@
 
 依赖 Python 3.8+、Git CLI 与 SVN CLI（运行时零第三方依赖，不依赖 `svnadmin`）。
 
+Linux 和 macOS 上的 SVN 路径含中文等非 ASCII 字符时，请使用 UTF-8 区域设置。Windows 上的 SVN 路径和参数仅支持 ASCII。
+
 ```sh
 python -m pip install -e .
 ```

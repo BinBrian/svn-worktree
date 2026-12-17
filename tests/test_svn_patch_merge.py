@@ -12,7 +12,7 @@ from unittest.mock import patch as mock_patch
 
 from svnwt.cli import _cli_prefix, _quote_cli_arg, main as cli_main, parser as cli_parser
 from svnwt.patch import FileDelta, make_patch_from_deltas, merge
-from svnwt.svn_patch import _collect_reject_files, _list_dir_rej_buckets, _snapshot_rej_files
+from svnwt.svn_patch import _collect_reject_files, _list_dir_rej_buckets, _patch_env, _snapshot_rej_files
 from svnwt.process import CommandResult, Error, git, svn, svn_capture
 from svnwt import svn as svn_api
 
@@ -20,6 +20,23 @@ try:
     from tests.support import SvnwtTestCase, snapshot
 except ImportError:
     from support import SvnwtTestCase, snapshot
+
+
+class PatchLocaleTests(unittest.TestCase):
+    def test_english_notifications_preserve_posix_filename_encoding(self):
+        for env, expected in (
+            ({"LC_ALL": "C.UTF-8", "LANG": "C"}, "C.UTF-8"),
+            ({"LC_CTYPE": "en_US.UTF-8", "LANG": "C"}, "en_US.UTF-8"),
+            ({"LANG": "en_US.UTF-8", "LANGUAGE": "fr"}, "en_US.UTF-8"),
+        ):
+            with self.subTest(env=env), mock_patch("svnwt.svn_patch.os") as system:
+                system.name = "posix"
+                system.environ = env
+                overrides = _patch_env()
+                self.assertFalse(overrides["LC_ALL"])
+                self.assertEqual(overrides["LC_CTYPE"], expected)
+                self.assertEqual(overrides["LC_MESSAGES"], "C")
+                self.assertEqual(overrides["LANGUAGE"], "C")
 
 
 class SvnPatchMergeTests(SvnwtTestCase):

@@ -26,6 +26,7 @@
   - SVN 1.15 中 `svn patch` 遇 `rejected hunk` 或 `Skipped` 仍返回退出码 `0`，且 `.svnpatch.rej` 默认被 SVN 忽略不可见；`C`/`D` 通知若用 `\s+` 或 `.strip()` 解析会丢失文件名前导空格；简单前缀匹配还会将 `app.txt.bak.svnpatch.rej` 误归属给 `app.txt`。
 - **防护实现**（[svn.py](../src/svnwt/svn.py)、[project.py](../src/svnwt/project.py)、[patch.py](../src/svnwt/patch.py)）：
   - 所有传给 SVN 的本地路径及远端 `svn info` URL 统一追加尾随 `@`（固定 revision 检出时追加 `@<rev>`）。
+  - POSIX 下 `svn patch` 的删除预检、预演和正式应用均保留调用方的字符编码。只将消息语言设为英文，避免 `LC_ALL=C` 使中文文件名触发 `E000022`。Windows CI 使用 SlikSVN 1.14.5，保留重复拒绝时对新增编号 `.svnpatch.rej` 文件的核查。
   - 通过 `svn_api.wc_root_info()` 复用原生 `svn info --xml` 的 `wc-info/wcroot-abspath`，并以 `os.path.samefile()` 验证目录本身即为工作副本根。
   - `state.json` 冻结绑定 `url` + `repository_uuid`；`sync`、`doctor` 及 `merge -> svn` 校验主树与所有受影响 External 的身份与拓扑，拒绝已 `svn switch` 的子路径与未登记嵌套 `.svn`。
   - `status_map_from_doc()` 使用工作副本内的词法相对路径而非对条目调用 `resolve()`，避免未受控 Junction/软链将其 `unversioned` 状态覆盖到指向的真实受控目录并绕过删除前像保护。

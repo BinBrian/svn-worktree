@@ -22,6 +22,8 @@ Keep your native SVN working copy as an autonomous workspace for everyday edits,
 
 Requires Python 3.8+, Git CLI, and SVN CLI (zero third-party Python runtime dependencies; no `svnadmin` runtime requirement).
 
+Use a UTF-8 locale for non-ASCII SVN paths on Linux and macOS. On Windows, keep SVN paths and arguments ASCII.
+
 ```sh
 python -m pip install -e .
 ```

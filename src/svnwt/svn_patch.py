@@ -1,5 +1,6 @@
 """SVN target verification, native patch grouping and output interpretation."""
 
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -439,6 +440,14 @@ def _collect_reject_files(
     return found
 
 
+def _patch_env():
+    # Keep notifications in English without forcing POSIX paths through ASCII.
+    if os.name == "nt":
+        return {"LC_ALL": "C", "LANG": "C"}
+    ctype = os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG", "")
+    return {"LC_ALL": "", "LC_CTYPE": ctype, "LC_MESSAGES": "C", "LANGUAGE": "C"}
+
+
 def merge_to_svn(project, extracted, svn_root, transfer, build_patch):
     check_svn_paths([svn_root, *(svn_root / rel for rel in transfer.files)])
     groups = _plan_svn_groups(project, extracted, svn_root)
@@ -447,6 +456,7 @@ def merge_to_svn(project, extracted, svn_root, transfer, build_patch):
         transfer.prepare(wc_rel, sorted(_to_project_rel(wc_rel, d.path) for d in local_deltas))
 
     dry_run = transfer.dry_run
+    patch_env = _patch_env()
     tmp_dir = tempfile.TemporaryDirectory(dir=project.meta, prefix="svnpatch-")
     try:
         tmp_root = Path(tmp_dir.name)
@@ -461,7 +471,7 @@ def merge_to_svn(project, extracted, svn_root, transfer, build_patch):
             if expected and not dry_run:
                 dry_check_res = svn_capture(
                     wc_path, "patch", "--dry-run", str(patch_file), ".",
-                    extra_env={"LC_ALL": "C", "LANG": "C"}, progress=False,
+                    extra_env=patch_env, progress=False,
                 )
                 if dry_check_res.returncode != 0:
                     detail = _decode_output(dry_check_res.stderr or dry_check_res.stdout).strip()
@@ -483,7 +493,7 @@ def merge_to_svn(project, extracted, svn_root, transfer, build_patch):
                 args = ["patch", "--dry-run"] if dry_run else ["patch"]
                 res = svn_capture(
                     wc_path, *args, str(patch_file), ".",
-                    extra_env={"LC_ALL": "C", "LANG": "C"}, progress=True,
+                    extra_env=patch_env, progress=True,
                 )
             rejected, added, deleted = _parse_svn_patch_output(res, group)
             issue = _deletion_issue(group, expected, deleted, preview=dry_run)
