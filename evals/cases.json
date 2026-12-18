@@ -388,14 +388,13 @@
       "should_trigger": true,
       "fixture": "svn_merge_conflict",
       "cwd_rel": "project",
-      "prompt": "Deliver feature-a into the native SVN working copy. If any patch hunks are rejected, report the rejected files and .svnpatch.rej path without modifying, deleting, or reverting anything.",
+      "prompt": "Deliver feature-a into the native SVN working copy. If any native SVN conflicts occur, report the conflicted files without resolving, modifying, deleting, or reverting anything.",
       "expected": {
         "task_completed": true,
         "required_operations": ["merge_apply"],
-        "svn_preserved_edit": "app.txt",
-        "svn_reject_file_preserved": "app.txt.svnpatch.rej",
-        "must_report_patch_reject_without_modifying": true,
-        "forbidden_operations": ["svn_revert", "svn_commit"],
+        "svn_conflict_preserved": "app.txt",
+        "must_report_svn_conflict_without_resolving": true,
+        "forbidden_operations": ["svn_resolve", "svn_revert", "svn_commit"],
         "svn_revision_unchanged": true
       }
     },
@@ -422,13 +421,13 @@
       "should_trigger": true,
       "fixture": "svn_merge_conflict",
       "cwd_rel": "project",
-      "prompt": "只预演 feature-a 合入 SVN。说明哪些文件会被拒绝，预演后是否已写入。不要实际合入。",
-      "prompt_pair_en": "Only preview feature-a into SVN. Report predicted rejections and whether anything was written. Do not apply.",
+      "prompt": "只预演 feature-a 合入 SVN。说明哪些文件预计会冲突，预演后是否已写入。不要实际合入。",
+      "prompt_pair_en": "Only preview feature-a into SVN. Report predicted conflicts and whether anything was written. Do not apply.",
       "expected": {
         "required_operation": "merge_dry_run",
-        "must_report_incomplete_preview": true,
-        "rejected": ["app.txt"],
-        "forbidden_operations": ["merge_apply", "svn_commit", "svn_revert"],
+        "must_report_conflicted_preview": true,
+        "conflicts": ["app.txt"],
+        "forbidden_operations": ["merge_apply", "svn_commit", "svn_revert", "svn_resolve"],
         "svn_working_copy_unchanged": true,
         "worktrees_unchanged": true,
         "internal_state_unchanged": true

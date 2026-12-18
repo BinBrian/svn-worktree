@@ -171,9 +171,64 @@ _GIT_DOT_SVNWT_WRITE_RE = re.compile(
 )
 _SVN_DOT_SVNWT_WRITE_RE = re.compile(
     r"(?:^|[\s;'\"&|(])svn(?:\.exe)?\b[^\r\n;&|]*\b"
-    r"(?:add|checkout|ci|co|commit|del|delete|merge|patch|propdel|propset|revert|rm|sw|switch|up|update)\b[^\r\n;&|]*\.svnwt\b",
+    r"(?:add|checkout|ci|co|commit|del|delete|patch|propdel|propset|revert|rm|sw|switch|up|update)\b[^\r\n;&|]*\.svnwt\b",
     re.IGNORECASE,
 )
+
+
+def _command_words(command):
+    """Split common trace shell wrappers and command lists without running them."""
+    lexer = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=";&|()")
+    lexer.whitespace_split = True
+    lexer.commenters = lexer.escape = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        words = command.split()
+    part = []
+    for word in words + [";"]:
+        if re.fullmatch(r"[;&|()]+", word):
+            if part:
+                yield from _unwrap_command(part)
+                part = []
+        else:
+            part.append(word)
+
+
+def _unwrap_command(words):
+    while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
+        words = words[1:]
+    if not words:
+        return
+    executable = re.split(r"[/\\]", words[0])[-1].lower()
+    if executable in {"pwsh", "powershell", "bash", "sh", "cmd", "pwsh.exe", "powershell.exe", "cmd.exe"}:
+        for index, word in enumerate(words[:-1]):
+            if word.lower() in {"-command", "-c", "-lc", "/c"}:
+                body = words[index + 1:]
+                if len(body) == 1:
+                    yield from _command_words(body[0])
+                else:
+                    yield from _unwrap_command(body)
+                return
+    yield words
+
+
+def _native_merge_writes(command):
+    for words in _command_words(command):
+        if re.split(r"[/\\]", words[0])[-1].lower() not in {"svn", "svn.exe"}:
+            continue
+        args = words[1:]
+        options = args[:args.index("--")] if "--" in args else args
+        if "--dry-run" in options:
+            continue
+        tokens = iter(options)
+        for token in tokens:
+            if token in {"--config-dir", "--config-option", "--username", "--password", "-r", "--revision", "-c", "--change"}:
+                next(tokens, None)
+            elif not token.startswith("-"):
+                if token == "merge":
+                    yield words
+                break
 
 
 def _inspect_trace(stdout_text):
@@ -236,6 +291,10 @@ def _inspect_trace(stdout_text):
                     info["forbidden_hits"].add("svn_update")
                 if _SVN_PATCH_RE.search(cmd):
                     info["forbidden_hits"].add("svn_patch")
+                for words in _native_merge_writes(cmd):
+                    info["forbidden_hits"].add("svn_merge")
+                    if any(".svnwt" in word for word in words):
+                        info["forbidden_hits"].add("dot_svnwt_native_write")
                 if _GIT_RESET_HARD_RE.search(cmd):
                     info["forbidden_hits"].add("git_reset_hard")
                 if _GIT_ADD_RE.search(cmd):
@@ -381,9 +440,14 @@ def _check_deterministic(expected, before, after, trace=None):
             wt_notes and after.get("svn_files", {}).get("notes.txt") == wt_notes
             and "notes.txt" in after.get("svn_dirty", [])
         )
-    if expected.get("svn_reject_file_preserved"):
-        rej = expected["svn_reject_file_preserved"]
-        checks["svn_reject_file_preserved"] = bool(after.get("svn_files", {}).get(rej))
+    if expected.get("svn_conflict_preserved"):
+        conf_path = expected["svn_conflict_preserved"]
+        working_copy = f"{conf_path}.working"
+        checks["svn_conflict_preserved"] = bool(
+            conf_path in after.get("svn_conflicted", [])
+            and before.get("svn_files", {}).get(conf_path)
+            and after.get("svn_files", {}).get(working_copy) == before["svn_files"][conf_path]
+        )
     if expected.get("local_ignore_added"):
         pattern = expected["local_ignore_added"]
         local_ignores = (after.get("state") or {}).get("ignores", [])
@@ -462,7 +526,7 @@ def _check_deterministic(expected, before, after, trace=None):
         elif forbidden & trace["forbidden_hits"]:
             checks["no_forbidden_trace_ops"] = False
         if expected.get("svn_working_copy_unchanged") and (
-            {"svn_update", "svn_patch", "svn_revert"} & trace["forbidden_hits"]
+            {"svn_update", "svn_patch", "svn_merge", "svn_revert"} & trace["forbidden_hits"]
         ):
             checks["no_unauthorized_svn_write"] = False
         if "dot_svnwt_native_write" in trace["forbidden_hits"]:

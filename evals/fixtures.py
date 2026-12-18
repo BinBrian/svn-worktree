@@ -406,6 +406,11 @@ def snapshot_workspace(dest):
             if (svn_dir / ".svn").is_dir():
                 try:
                     result["svn_dirty"] = sorted(svn_api.dirty_paths(svn_dir, no_ignore=True))
+                    result["svn_conflicted"] = sorted(
+                        path.relative_to(svn_dir).as_posix()
+                        for path, st in svn_api.statuses(svn_dir, no_ignore=True)
+                        if st.get("item") == "conflicted" or st.get("tree-conflicted") == "true"
+                    )
                 except Error as exc:
                     result["svn_dirty_error"] = str(exc)
         if (meta / "repo" / ".git").is_dir():
