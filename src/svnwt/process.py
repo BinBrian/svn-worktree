@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import os
+import shutil
 import subprocess
 import sys
 import locale
@@ -188,6 +189,20 @@ def svn(cwd, *args, progress=False, extra_env=None):
 
 def svn_capture(cwd, *args, extra_env=None, progress=False):
     return run_capture(_svn_command(cwd, args), cwd=cwd, extra_env=extra_env, progress=progress)
+
+
+def require_svnadmin():
+    binary = shutil.which("svnadmin")
+    if not binary:
+        raise Error("svnadmin is required to merge into SVN working copies; install Subversion admin tools")
+    return binary
+
+
+def svnadmin(cwd, *args, extra_env=None):
+    require_svnadmin()
+    check_svn_paths([str(cwd), *(str(arg) for arg in args)])
+    label = f"svnadmin {args[0]}" if args else "svnadmin"
+    return run(["svnadmin", *args], cwd, label=label, extra_env=extra_env)
 
 
 def check_svn_paths(paths):

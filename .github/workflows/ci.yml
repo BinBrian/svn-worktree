@@ -53,7 +53,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          # Chocolatey's "svn" package ships 1.8.15, which lacks numbered patch rejects.
+          # Chocolatey's "svn" package ships 1.8.15; SlikSVN 1.14.5 provides modern svn/svnadmin alongside Linux/macOS 1.14/1.15.
           choco install -y sliksvn --version=1.14.5 --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bin = Join-Path $env:ProgramFiles 'SlikSvn\bin'

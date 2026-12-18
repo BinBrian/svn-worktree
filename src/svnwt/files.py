@@ -72,28 +72,60 @@ def render_git_exclude_content(local_patterns=()):
     return "\n".join(lines).encode("utf-8")
 
 
-def assert_no_nested_vcs(root):
-    """Refuse removal if any nested .git/.svn/.svnwt metadata or unreadable directory exists inside a worktree."""
+def assert_no_nested_vcs(root, *, allow_root_git_file=True, allow_links=True, subject="Worktree"):
+    """Refuse removal if nested .git/.svn/.svnwt metadata, disallowed links, or unreadable dirs exist."""
     root_path = Path(root)
+    if not allow_links and is_link(root_path):
+        raise Error(f"{subject} path is a symbolic link or junction ({root_path}); removal refused")
 
     def _on_error(exc):
-        raise Error(f"Cannot inspect directory while checking worktree safety: {exc}") from exc
+        raise Error(f"Cannot inspect directory while checking {subject.lower()} safety: {exc}") from exc
 
     for parent, dirs, files in os.walk(root_path, followlinks=False, onerror=_on_error):
         parent_path = Path(parent)
         for name in (*dirs, *files):
+            candidate = parent_path / name
+            if not allow_links and is_link(candidate):
+                rel = candidate.relative_to(root_path).as_posix()
+                raise Error(f"{subject} contains a symbolic link or junction ({rel}); removal refused")
             if name.casefold() in {".git", ".svn", ".svnwt"}:
-                candidate = parent_path / name
                 if (
-                    parent_path == root_path
+                    allow_root_git_file
+                    and parent_path == root_path
                     and name == ".git"
                     and not is_link(candidate)
                     and candidate.is_file()
                 ):
                     continue
                 rel = candidate.relative_to(root_path).as_posix()
-                raise Error(f"Worktree contains nested version-control metadata ({rel}); removal refused")
+                raise Error(f"{subject} contains nested version-control metadata ({rel}); removal refused")
         dirs[:] = [name for name in dirs if not is_link(parent_path / name)]
+
+
+def rmtree_readonly(path):
+    """Remove a directory tree, clearing read-only attributes (e.g. SVN db/format on Windows)."""
+    target = Path(path)
+    if os.name == "nt":
+        # SVN creates pristine files beyond MAX_PATH even on machines where
+        # Python's normal Win32 calls cannot subsequently unlink those files.
+        absolute = os.path.abspath(target)
+        if not absolute.startswith(("\\\\?\\", "\\\\.\\")):
+            absolute = "\\\\?\\UNC\\" + absolute[2:] if absolute.startswith("\\\\") else "\\\\?\\" + absolute
+        target = Path(absolute)
+    if not target.exists() and not is_link(target):
+        return
+
+    def _on_error(func, failed_path, exc_info):
+        error = exc_info[1]
+        if os.name != "nt" or not isinstance(error, PermissionError) or func not in (os.unlink, os.remove):
+            raise error
+        info = os.lstat(failed_path)
+        if not stat.S_ISREG(info.st_mode) or is_link(Path(failed_path)) or info.st_mode & stat.S_IWRITE:
+            raise error
+        os.chmod(failed_path, info.st_mode | stat.S_IWRITE)
+        func(failed_path)
+
+    shutil.rmtree(target, onerror=_on_error)
 
 
 def write_tree(root, files):
