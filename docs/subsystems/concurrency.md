@@ -1,6 +1,6 @@
 # 子系统：并发与异常处理
 
-涉及模块：`src/svnwt/project.py`、`src/svnwt/patch.py`、`src/svnwt/svn.py`、`src/svnwt/cli.py`。
+涉及模块：`src/svnwt/project.py`、`src/svnwt/patch.py`、`src/svnwt/svn_merge.py`、`src/svnwt/git_apply.py`、`src/svnwt/svn.py`、`src/svnwt/cli.py`。
 
 ## OS 内核锁模型
 
@@ -22,13 +22,14 @@
 
 - **内部元数据原子写入**：`atomic_write_bytes()` 使用同目录短前缀临时文件写入、`fsync` 后 `os.replace` 原子替换（Windows 下带短暂 `PermissionError` 重试），用于 `state.json`、`baselines/*.json` 与托管 `.git/info/exclude`。
 - **只读 `--dry-run` 隔离**：
-  - `worktree -> svn --dry-run` 仅在 `.svnwt` 临时目录写入一次性补丁文件并调用原生 `svn patch --dry-run`，结束后立即删除临时文件，对工作副本零写入；
+  - `worktree -> svn --dry-run` 在 `.svnwt/svnmerge-*` 按需创建临时 SVN 仓，能直接合并的项在目标上运行原生预演。保留文件的修改在隔离的 r1 工作副本中用原生预演核对。新目录、同名新增和直接结构动作按计划判断。不写目标 SVN 工作副本，结束时立即清理临时仓。
   - `svn -> worktree --dry-run` 仅做只读前置校验（含受影响路径 `BASE == R` 与目标 worktree 干净/对齐校验）并输出执行计划，不写目标工作区、不建临时索引、不触碰 `.svnwt/repo/.git/objects`。
 - **部分执行与状态如实汇报**：
-  - 显式 SVN 预演启动后，执行错误、中断和后续清理异常均保留已知分组结果并返回 `incomplete`。正式写入前的内部删除检查属于前置校验，检查失败时拒绝写入。
+  - 显式 SVN 预演从开始准备预演仓或执行首个纯计划分组起，执行错误、中断和后续清理异常均保留已知分组结果并返回 `incomplete`。准备和清理同时失败时保留两个原因。正常预测出原生文本冲突时返回 `conflicted`（退出码 `3`，零目标写入）。常规模式下的结构性冲突告警在任何临时仓构造和写入前整批返回 `rejected`。
   - `transfer.py` 仅在进程内记录执行进度。正式应用期间捕获 Ctrl+C 时保留已完成组，将执行中和未启动的组分别标为 `incomplete` 与 `not_run`，输出可用 JSON 并退出 130。强制终止进程或输出流不可用时无法保证交付 JSON，不自动重试或回滚。
-  - 多 External SVN 合并中，单组出现正常 `svn patch` 拒绝（`.svnpatch.rej`）或跳过（`Skipped`）不阻断后续独立分组；若某组执行返回非零或抛异常，立即停止后续分组并将其标为 `not_run`，整次返回 `incomplete` 与非 0 退出码；
-  - 一旦进入正式写入阶段，任何后续状态查询、拒绝文件扫描、临时目录清理或子进程异常一律归类为 `incomplete`，并保留已确认的分组、文件、拒绝与跳过信息，严禁误报为未产生修改的 `rejected`；
+  - 多 External SVN 合并中，单组出现已确认的原生文本冲突 `C`（`conflicted`）不阻断后续独立分组继续执行；若某组执行返回非零、核验失败、出现意外树/属性冲突或抛异常，立即停止后续分组并将其标为 `not_run`，整次返回 `incomplete` 与退出码 `1`；
+  - 一旦进入正式写入阶段，任何后续状态查询、属性复核、临时仓清理（`rmtree_readonly`）或子进程异常一律归类为 `incomplete`，并保留已确认的分组、文件、已知冲突与**仅已完成的 `forced` 动作**，严禁误报为未产生修改的 `rejected`；
+  - 对 `--keep-local` 文件，执行恢复前在原件同目录落盘并核验独立副本。原子回写和内容核验完成后才移除该副本。恢复中断时检查 JSON 的 `reason` 和同目录的 `.svnwt-keep-*.bak`，保留原件和副本供人工核对。强制终止可能来不及输出 JSON。
   - 从 SVN 迁入时，`merge` 在开始构造临时提交前记录写入启动，因为对象库可能已在清理临时索引前发生变化。`create --from-svn` 从创建 worktree 开始记录，直到传递结束。
   - 正式 `merge` 或 `create --from-svn` 结束后的锁释放异常：仅将非 `rejected` 的正式合并结果（如 `applied` / `conflicted` / `incomplete`）保守升级为 `incomplete` 并保留结果明细，绝不覆写前置检查已拒绝、零写入的 `rejected` 结果；
   - 中断后 `.svnwt/` 内部基线与历史保持完好，目标工作区现场可直接使用原生 `svn status` / `git status` 核查与处理。

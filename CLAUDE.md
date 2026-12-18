@@ -26,7 +26,7 @@
 实现须保持以下约束：
 
 - 内部只有 `.svnwt/repo` 一份基线工作文件，SVN 与 Git 在同一目录维护各自元数据。由 `svn update` 原地更新，再由 Git 暂存和记录快照。
-- 版本控制能力优先复用 SVN/Git CLI：`svnwt merge` 仅跨越 SVN/Git 边界且要求参与的 worktree 已对齐最新本地基线（`worktree -> svn` 调用原生 `svn patch`；`svn -> worktree` 要求目标 worktree 工作区干净，局部核验受影响路径的来源身份及 SVN `BASE` 与当前基线字节一致后，通过一次性临时索引构造基于基线的提交并调用原生 `git cherry-pick --no-commit`；直接 `worktree -> worktree` 显式拒绝，由用户在目标 worktree 内使用原生 Git 如 `git merge svnwt/<source>` / `git cherry-pick`）。`svnwt create` 支持 `--sync` 及 `--from-svn [--path ...]` 将原生 SVN 选定改动直接迁入新建 worktree。`--base` 仅保留于只读 `svnwt diff`。不引入临时 SVN 仓库、不仿真冲突语义、不建 `--dry-run` 虚拟对象库/索引沙箱、不自动翻译 `svn:ignore`；运行时不依赖 `svnadmin`。
+- 版本控制能力优先复用 SVN/Git CLI：`svnwt merge` 仅跨越 SVN/Git 边界且要求参与的 worktree 已对齐最新本地基线（`worktree -> svn` 采用 Foreign-Repository `svn merge`（固定 `payload/` 根的一次性微型临时 SVN 仓，合并后即刻清理，不写 `svn:mergeinfo`）+ 前置 `unversioned` 编排 + 显式 `--force` 放行结构冲突；`svn -> worktree` 要求目标 worktree 工作区干净，局部核验受影响路径的来源身份及 SVN `BASE` 与当前基线字节一致后，通过一次性临时索引构造基于基线的提交并调用原生 `git cherry-pick --no-commit`；直接 `worktree -> worktree` 显式拒绝，由用户在目标 worktree 内使用原生 Git 如 `git merge svnwt/<source>` / `git cherry-pick`）。`svnwt create` 支持 `--sync` 及 `--from-svn [--path ...]` 将原生 SVN 选定改动直接迁入新建 worktree。`--base` 仅保留于只读 `svnwt diff`。不仿真冲突语义、不建 Git `--dry-run` 虚拟对象库/索引沙箱、不自动翻译 `svn:ignore`；仅 `merge <wt> svn` 延迟要求本机 `svnadmin` 可用。
 - External 在 worktree 中作为普通目录。来源清单由工具自动发现，只用于 SVN/Git 边界；worktree 的 Git 历史独立演进，不建立逐提交的 SVN Revision 对应关系。
 - Git 始终排除所有层级的 `.svn`，包括强制暂存时。本地共享忽略规则仅通过 `svnwt ignore` 显式管理并托管渲染至 `.svnwt/repo/.git/info/exclude`；忽略规则仅控制可见性，不授权删除文件。
 - 配置的原生 SVN 工作副本（CLI 空间名 `svn`）和各 worktree 是用户开发空间。基线同步只操作内部 repo，保留用户已有修改、暂存内容及正在进行的 Git 操作。
@@ -42,8 +42,9 @@
 ## 差异与数据保护
 
 - 按 SVN/Git 提供的变更路径读取必要内容。路径过滤在内容读取前生效；来源端与目标端均防护 `assume-unchanged` / `skip-worktree` 隐藏状态。
-- 严格校验路径越界、目录层级与目标端大小写别名碰撞、目标目录障碍、External 来源身份与拓扑、SVN 文件属性、目标未提交本地移动（`moved-to`/`moved-from`）、独立 CR 换行、受影响目标二进制/非 UTF-8 内容、SVN 删除前像字节一致、删除触发的空目录删除与已计划删除/替换的 SVN 祖先目录及目标文件（防止 `svn patch` 静默恢复为 `R` 或绕过属性保护），在不全局覆盖用户 `.gitattributes` `diff`/`merge` 自治的前提下于补丁生成端隔离 `.gitattributes` 并核验最终补丁完整覆盖预期改动。
-- 正式写入开始后的失败、异常或临时目录清理失败一律保守归类为 `incomplete` 并保留已完成分组结果，绝不误报为未产生修改的 `rejected`；`svn patch` 遇任何 `rejected hunk` 或 `Skipped` 必须按固定列宽保留前导空格、显式列出被拒文件、精确 `.svnpatch.rej` 路径与跳过项并返回非 0 退出码。
+- 严格校验路径越界、目录层级与目标端大小写别名碰撞、目标目录障碍、External 来源身份与拓扑、SVN 文件属性（含 `D`/`!` 路径的 `BASE` 属性及隔离 `svn:auto-props`）、稀疏工作副本（`depth=exclude`/非 `infinity` 祖先）、目标未提交本地移动（`moved-to`/`moved-from`）、受影响目标二进制/非 UTF-8 内容、已计划替换（`R`）的目标/祖先，以及 `--force` 强删目录子树前的严格嵌套版本库（含根部 `.git` 文件）、符号链接/Junction、External 边界与属性防护；在不全局覆盖用户 `.gitattributes` `diff`/`merge` 自治的前提下于补丁生成端隔离 `.gitattributes` 并核验最终补丁完整覆盖预期改动。
+- 常规模式遇结构性冲突（`Delete vs Edit`、`Edit vs Delete`、`Edit vs Unversioned`、计划删除/缺失祖先或目标、`keep-local` 残留、文件/目录类型障碍、空文件覆盖非空文件）一律整批前置告警拒绝（`status: "rejected"`，零写入）；`--force` 仅授权已校验的结构动作且绝不透传给 `svn merge --force`，普通文本冲突（含预版本化的异内容 `Add vs Add`）始终保持 SVN 原生 `C` 冲突（`status: "conflicted"`，退出码 `3`）。正式写入开始后的失败、异常、核验缺失或临时仓清理失败一律保守归类为 `incomplete` 并保留已完成分组及已完成 `forced` 记录，绝不误报为 `rejected`。
+- 对 `D` / `!` 文件目标查明 SVN 节点类型。文件目标实际为缺失目录、节点类型不明或待删目录含缺失节点时硬拒绝。删除本地新增或修改的文件即使内容与前像相同也须 `--force`。删除普通缺失文件、修改清空非空文件和新增空文件覆盖非空文件都须 `--force`，普通修改仍走原生三方合并。删除已为 `D` 且没有残留的文件无需写入。强删目录前检查连带文件的文本内容。恢复 `--keep-local` 前保存同目录可恢复副本，原子回写并核验后才删除副本，预演使用隔离的原生三方合并。查询 XML 前保存原生冲突路径。
 - 删除开发目录时保留可恢复的历史（拒绝游离 HEAD、进行中 Git 操作、锁定 worktree 及嵌套 `.git`/`.svn`/`.svnwt` 仓库）；不得把“通过 Patch 迁移成功”当作 Git 历史已合并的证明。
 - `.svnwt` 包含仓库及开发历史，是持久化数据。清理、移动或重建前核实引用关系、目标绝对路径和恢复方案；迁移后验证 Git 引用、工作区连接及来源记录。
 - 正式 SVN 提交、Git 提交、推送和发布，按用户明确要求执行。

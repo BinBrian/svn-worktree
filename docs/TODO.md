@@ -13,7 +13,9 @@
 
 遇到新边界情况时，先判断违反了哪条标准。若六条均满足，且行为属于已声明的原生工具限制，就接受该限制，不再增加兼容逻辑。
 
-## 可靠性重构验收记录
+## 历史验收记录（截至 `4a4b6b0`）
+
+下列补丁拒绝、跳过及 `.svnpatch.rej` 条目只描述旧版 `svn patch` 引擎。现行契约见[差异交换](subsystems/patch-exchange.md)和下方架构决策。
 
 使用临时 SVN 仓库和 Git worktree 核对文件、索引、stdout JSON、stderr 提示和退出码。原生用例覆盖补丁拒绝、索引锁失败、冲突和 External 分支差异。缺失通知、冲突伴随错误和 Ctrl+C 通过注入输出或异常验证，见[可靠性回归用例](../tests/test_transfer_reliability.py)。
 
@@ -44,13 +46,19 @@
 - [x] 显式预演执行失败或清理失败时保留分组结果，区分前置拒绝和执行中断。
 - [x] 无法确认新拒绝文件时保留拒绝路径，不回退到历史 `.svnpatch.rej`。
 
+## 本轮复审核验
+
+- 受影响路径的版本类型、删除范围、文本保护、缺失文件和改空授权见 [SVN 合并回归](../tests/test_svn_merge_safety.py)。
+- 保留文件恢复、预演与正式冲突、异常证据保留、Windows 长路径清理使用独立临时工作副本验证。恢复失败时检查 `reason` 指向的同目录副本。
+- 评测命令识别区分项目目录名、原生 `svn merge` 和 `--dry-run`，见 [评测工具测试](../evals/test_run.py)。
+
 ## 本阶段的支持边界
 
 | 场景 | 处理方式 |
 | --- | --- |
 | 普通 UTF-8 文本增删改（含空文件）、目录型 External | 支持双向传递，按主树及 External 核对来源和路径 |
-| 目标有无关修改 | 允许，保留已有修改 |
-| 目标有同文件修改 | 通过必要的数据保护检查后交由原生工具处理，如实报告冲突、拒绝和跳过 |
+| 目标有无关修改 | SVN 目标允许并保留已有修改，Git 目标要求干净 |
+| SVN 目标有同文件修改 | 通过必要的数据保护检查后交由原生工具处理，如实报告冲突、拒绝和跳过 |
 | 相关路径已有未解决冲突 | 在正式应用前拒绝 |
 | 二进制或非 UTF-8 内容变更、文件属性、权限、链接、复杂目录结构变换 | 拒绝传递 |
 | 重命名和移动 | 可表示为普通文件删除与新增时按内容传递，不保留移动历史，保留目标端本地移动保护 |
@@ -72,20 +80,20 @@
 
 | 能力 | 最终契约 |
 | --- | --- |
-| `worktree -> svn`（`merge <wt> svn`） | 要求 `W == R`；原生 `svn patch`（按 WC / External 分组直接应用，接受 `.svnpatch.rej` 与跳过项，显式报告并返回非 0 退出码） |
+| `worktree -> svn`（`merge <wt> svn`） | 要求 `W == R` 及本机 `svnadmin`；Foreign-Repository `svn merge`（固定 `payload/` 根一次性临时仓、用完即删、零 `svn:mergeinfo`）+ 前置 `unversioned` 编排（未受控父目录自动 `A`、未受控 `Add vs Add` 局部 `--no-auto-props` 预版本化转原生 `C`）+ 常规模式结构冲突整批前置拒绝（`warnings`）+ `--force` 显式放行结构动作（普通文本冲突保持原生 `C`，退出码 `3`） |
 | `svn -> worktree`（`merge svn <wt>`） | 要求 `W == R`、目标 worktree 干净、局部核验受影响路径 `BASE == R`；临时索引构提交 + 原生 `git cherry-pick --no-commit`（Git 原生登记 `UU`/`AA`/`modify_delete` 冲突，退出码 `3`） |
 | `create --from-svn` | `svnwt create <name> [--sync] [--from-svn [--path ...]]`：前置校验非空与局部 `BASE == R` 后建仓并直接迁入选定 SVN 改动 |
 | `worktree -> worktree` | `svnwt merge` 显式拒绝（`status: "rejected"`，退出码 `1`）；各 worktree 共享 `.svnwt/repo` 与本地 `svnwt/<name>` 分支，直接使用原生 Git（`git merge svnwt/<source>`、`git cherry-pick`）或 `svnwt diff <source>` |
-| `--dry-run` | SVN 侧调用原生 `svn patch --dry-run`；Git 侧返回只读执行计划与必要检查（零对象库/索引写入，不建预演沙箱） |
+| `--dry-run` | SVN 侧按计划拆分预演仓并调用原生 `svn merge --dry-run`（预测冲突返回 `conflicted`、退出码 `3`，零写入）；Git 侧返回只读执行计划与必要检查（`planned`，零对象库/索引写入，不建预演沙箱） |
 | 忽略规则 | 仅保留显式 `svnwt ignore list / add / remove`（持久化于 `.svnwt/state.json`，托管渲染 `.git/info/exclude`） |
 | `update` 闭环 | 保留 `svnwt update <name> --continue / --abort` |
-| 结果语义 | 简化为 `applied` / `conflicted` / `rejected` / `incomplete`（及 Git 预演 `planned`） |
-| 明确不实现 | `worktree -> worktree` 的 `svnwt merge` 转发、SVN 临时仓库 / Foreign-Repo Merge、临时仓 GC、`svn:ignore` 自动翻译、`remove --clean-ignored`、自动回滚与冲突解决命令 |
+| 结果语义 | 双端统一为 `applied` / `conflicted`（退出码 `3`） / `rejected` / `incomplete`（及 Git 预演 `planned`），移除旧补丁字段 `rejected`/`reject_files`/`skipped`，增加 `force`/`forced`/`warnings` |
+| 明确不实现 | `worktree -> worktree` 的 `svnwt merge` 转发、树冲突临时仓暂留与惰性 GC（通过预版本化与结构冲突前置拦截消除树冲突）、`svn:ignore` 自动翻译、`remove --clean-ignored`、自动回滚与冲突解决命令 |
 
-### 已明确接受的原生局限（不再通过仿真层弥补）
+### 已明确接受的原生边界
 
-- `svn patch` 不具备完整三方合并，不登记 `.svn/wc.db` 原生 `C` 状态，不触发 TortoiseSVN 冲突界面或 `svn resolve`，也不阻止含 `.svnpatch.rej` 的文件提交；`.svnpatch.rej` 可能默认被 SVN 忽略，由 `svnwt` 在输出中显式列出。
-- Git 与 SVN 保留各自的冲突语义与 `--dry-run` 能力，不为了统一体验在 Python 中重复实现版本控制系统。
+- `worktree -> svn` 延迟要求本机可用 `svnadmin` 构造一次性微型临时仓（仅含受影响文件，用完即删，零 `svn:mergeinfo`）。
+- Git 侧 `--dry-run` 仅返回只读前置检查计划（`planned`），不预测三方合并冲突；SVN 侧 `--dry-run` 在零写入前提下预测原生文本冲突与结构告警。
 
 ---
 

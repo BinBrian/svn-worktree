@@ -1,6 +1,6 @@
 # 子系统：差异交换
 
-`patch.py` 编排差异提取和补丁生成。`files.py` 和 `svn.py` 处理路径与来源。`svn_patch.py` 和 `git_apply.py` 分别检查目标并调用原生工具。`transfer.py` 保存差异和本次执行结果，`cli.py` 负责输出和退出码。
+`patch.py` 编排差异提取和补丁生成。`files.py` 和 `svn.py` 处理路径与来源。`svn_merge.py` 和 `git_apply.py` 分别检查目标并调用原生工具。`transfer.py` 保存差异和本次执行结果，`cli.py` 负责输出和退出码。
 
 ## 命令一览
 
@@ -10,6 +10,7 @@ svnwt diff svn
 svnwt diff feature-a --base <commit>
 svnwt merge feature-a svn --dry-run
 svnwt merge feature-a svn --path src/module
+svnwt merge feature-a svn --force
 svnwt merge svn feature-a --dry-run
 svnwt merge svn feature-a --path src/module
 ```
@@ -35,25 +36,38 @@ svnwt merge svn feature-a --path src/module
 
 - 仅提取与传递普通 UTF-8 纯文本内容差异（含空文件）；拒绝二进制修改、权限/模式变更、重命名/复制元数据、SVN 属性变更、符号链接、空目录、大小写路径/目录层级碰撞及文件/目录同名互换。
 - 来源为 Git worktree 时，在提取前检查选定范围内的未合并路径（`ls-files -u`）与 `assume-unchanged` / `skip-worktree` 隐藏索引标记，防止静默漏传改动。
-- 提取与构造补丁时，`.git/info/attributes` 仅禁用 `text`/`eol`/`filter`/`ident`/`working-tree-encoding`（不全局覆盖 `diff`/`merge`，保留用户在 worktree 中原生 `git diff`/`git merge` 对 `.gitattributes` 的自治权），而补丁生成统一传入 `--text --no-ext-diff --no-textconv`，并按 `\n` 严格切分补丁行（避免文本内嵌 `\r` 伪造补丁头），对每份最终补丁做且仅做一次完整覆盖校验（`merge -> svn` 不再生成并丢弃整仓 `raw_patch`），绝不因 `binary`/`-diff`/`diff=<driver>`/`eol` 属性静默漏传文本改动。
+- 提取与构造补丁时，`.git/info/attributes` 仅禁用 `text`/`eol`/`filter`/`ident`/`working-tree-encoding`（不全局覆盖 `diff`/`merge`，保留用户在 worktree 中原生 `git diff`/`git merge` 对 `.gitattributes` 的自治权），而 `svnwt diff` 补丁生成统一传入 `--text --no-ext-diff --no-textconv`，并按 `\n` 严格切分补丁行（避免文本内嵌 `\r` 伪造补丁头），对导出的最终补丁做且仅做一次完整覆盖校验（`svnwt merge` 双方向均直接基于提取的内存 `FileDelta` 执行，不生成 unified patch），绝不因 `binary`/`-diff`/`diff=<driver>`/`eol` 属性静默漏传文本改动。
 - 路径过滤在内容读取前生效；Git 历史 blob 通过单次 `git cat-file --batch` 批量读取。
 
-### 2. `worktree -> svn`（原生 `svn patch`）
+### 2. `worktree -> svn`（Foreign-Repository `svn merge` + 前置 `unversioned` 编排 + `--force`）
 
-- 每组都以预期文件清单核对原生路径通知。单独出现的 `rejected hunk`、跳过通知、非零文本冲突、属性冲突、树冲突或跳过统计均足以判定 `incomplete`。通知缺失时由 `reason` 说明无法确认的路径或缺少的明细。只有本次新增且能唯一确认的拒绝文件进入 `reject_files`。即使确认不了拒绝文件，仍保留 `rejected` 中的已知目标路径。
-- 同时检查 SVN 状态中的 `props` 和文件现有属性。目标文件本地修改或删除属性时拒绝写入，包括删除最后一个属性。目标文件和相关祖先的 `props="conflicted"` 也会阻止应用。
+- **单一计划与全分组前置检查（零写入）**：仅在 `target == "svn"` 时延迟检查 `svnadmin` 可用；按主树及各目录型 External 拆组构造 `SvnGroupPlan`（含 `PlannedDelta`、`ForcedAction`、`warnings`），供预演、正式执行与核验共用。
+- **硬安全守卫（不可被 `--force` 绕过）**：
+  - 校验主工作副本与受影响 External 的 `url`、`repository_uuid` 及拓扑一致；拒绝缺失 External、未登记嵌套 `.svn`、`wc-locked`、`switched`、已有未解决文本/属性/树冲突、本地未提交移动（`moved-to`/`moved-from`）、计划替换（`R`）、稀疏工作副本（通过 `svn info --xml` 识别 `depth=exclude` 或非 `infinity` 祖先）、大小写别名碰撞（磁盘/状态/External 前缀）、符号链接/Junction、二进制/非 UTF-8 目标文件，以及现有/本地修改/冲突属性和 `D`/`!` 路径的 `BASE` 属性（`svn proplist -r BASE --xml`）。
+  - 所有 `svn add`（临时仓与目标 WC）均显式传入 `--no-ignore --no-auto-props` 并复核零属性，隔离客户端 `auto-props` 与仓库继承型 `svn:auto-props`。
+  - 强删障碍目录前，拒绝嵌套版本库（含根部 `.git` 文件）、符号链接、Junction、不可读节点、External 重叠、异常 SVN 状态及属性。告警和 `--dry-run --force` 列出实际障碍路径、连带文件总数和最多五个例子。强删检查覆盖全部连带文件，包括未受控和被忽略的文件。若发现非普通文件、二进制或非 UTF-8 内容，整批硬拒绝。文件型祖先、未受控同名文件及 `--keep-local` 残留同样必须通过文本检查。
+- **核心传递策略**：
+  - **常规增删改**：微型临时仓固定引入 `payload/` 根目录（`r1` 始终提交 `payload/` 及所有将在 `svn merge` 前受控的父目录骨架与前像；`r2` 提交增删改，删文件绝不删父目录，校验提交版本为 `2`），以 `<repo_url>/payload@` 为源执行 `svn merge -c 2 --accept=postpone --allow-mixed-revisions`（零 `svn:mergeinfo` 污染）。目标无改动直接 `U`，不同位置改动执行真正三方合并 `G`，同位置重叠生成 **SVN 原生文本冲突 `C`**（`status: "conflicted"`，退出码 `3`，`svn commit` 硬拦截 `E155015`）。
+  - **未受控父目录与 `Add vs Add`**：目标不存在且父目录未受控时，由 `svn merge` 自动 `A` 目录与文件并保留无关 `?` 文件；目标已存在同名未受控文件时，先按 `--depth=empty --no-ignore --no-auto-props` 局部版本化未受控父目录与目标文件：同内容直接完成，异内容（双方非空）统一经 `r1="" -> r2=after` 生成 **SVN 原生文本冲突 `C`**（`add_add` 类型；无需暂留临时仓，`mine-full` 后 `svn revert` 可无损恢复为 `?`）。
+  - **结构性冲突与授权**　删除遇到本地编辑、未受控同名文件或保留文件，修改遇到删除或未受控文件，新增遇到 `D` / `!`，以及祖先缺失、已删或文件与目录类型相互阻塞时，默认整批拒绝并输出 `warnings`。只有 `--force` 允许已检查的结构动作。目录祖先只用 `svn revert --depth=empty` 恢复，保留兄弟状态。`svnwt` 不把 `--force` 传给 `svn merge`。
+  - 对 `D` / `!` 文件目标同时检查磁盘类型和 `svn info --xml`。无法确认类型、元数据表明是目录但磁盘上已缺失，或实际类型不符时，即使指定 `--force` 也拒绝操作。待删障碍目录内有缺失节点时同样拒绝，避免将不可见子树排入删除。
 
-- **来源身份与安全守卫**：校验主工作副本与受影响目录型 External 的 `url`、`repository_uuid` 及 External 拓扑未偏离来源基线清单；拒绝缺失 External（含大小写不敏感目标上的大小写别名路径）、未登记嵌套 `.svn`、`wc-locked`、已 `svn switch` 的子路径、目标未提交本地移动（`moved-to`/`moved-from`）、大小写不敏感目标上的路径/目录及 External 前缀大小写别名碰撞（覆盖干净受控目录、脏目录、已计划删除目录以及基线/缺失/已移除的 External 路径）、独立 CR（`\r`）换行、已有 SVN 文件属性的目标文件、非 UTF-8/二进制目标文件、空文件新增落到已有非空受控文件（避免 `svn patch` 0-hunk 静默无操作）、文件/目录类型障碍，以及祖先目录或目标文件本身在目标 SVN 中已计划删除或替换（`D` / `R`，防止 `svn patch` 将已删路径静默恢复为 `R` 或绕过原有文件属性保护）。
-- **删除前像校验与空目录删除防护**：
-  - 对任何文件删除补丁（`after is None`），若目标文件在磁盘存在且非未受控/忽略项，则校验目标文件内容与补丁前像严格字节一致；若目标存在本地未提交修改，则在正式写入前直接拒绝（`status: "rejected"`），避免静默丢弃本地编辑（目标缺失或为未受控/忽略文件时保留原生 `svn patch` 跳过语义）。
-  - 正式操作只对含删除的分组执行额外的 `svn patch --dry-run`。每个预期删除路径须有 `D` 通知或明确对应的拒绝、跳过记录。缺少依据或出现计划外删除时，在任何正式写入前返回 `rejected`。显式预演每组只执行一次。
-  - 正式执行后再次检查每组删除通知，包含原本未计划删除的分组。若实际删除超出计划或无法确认预期删除，返回 `incomplete`，在 `reason` 列出路径并停止后续分组。外部进程仍可能在检查与应用之间改变目标，不能保证自动恢复。
-- **全分组前置准备与直接应用**：按主树及各 External 将净差异拆分为独立 WC 相对补丁，先完成**全部分组**的补丁生成、落盘及上述前置检查，再依次执行原生 `svn patch`（`--dry-run` 时执行原生 `svn patch --dry-run`，零工作区写入）。一旦首个正式 `svn patch` 启动，后续任意异常、非零退出码或临时补丁目录清理失败（`OSError`）一律保守标为 `incomplete`（绝不误报为 `rejected`），保留全部已完成分组结果并将未执行分组标为 `not_run`。
-- **接受部分应用与补丁拒绝**：
-  - 允许目标 `svn` 存在未提交修改；不重叠上下文自动应用，无法匹配的 hunk 由 SVN 原生写出 `.svnpatch.rej`，未受控障碍路径由 SVN 原生跳过（`Skipped`）。
-  - **绝不仅凭 `svn patch` 退出码判断成功**（SVN 1.15 在存在 rejected hunk / skipped 时仍返回 `0`）：`svnwt` 按固定 10 列前缀解析原生 `C`/`A`/`R` 通知以保留文件名中的前导空格，并通过每父目录 $O(1)$ 分桶缓存精确核查实际生成的 `.svnpatch.rej` / `.<digits>.svnpatch.rej` 路径（排除同批实际新增的版本化文件、避免前缀误碰撞；即使拒绝文件扫描发生 I/O 异常也完整保留已解析的 `rejected` 与 `skipped`），将结果记为 `incomplete` 并返回退出码 `1`；对未生成 `.rej` 的跳过项，在 stderr 给出含必要 `-C` 与 `--path=<arg>` 形式的 `svnwt diff` 补丁获取命令（Windows 下采用 PowerShell 单引号字面量转义，同时覆盖 `@` 等特殊字符，防止 `$var` 展开及 `-C @proj` 参数展开/splatting）。
-  - 多 External 场景下，单个 WC 出现正常补丁拒绝/跳过不阻断其他独立 WC 继续执行，结果按 WC 分组如实报告；若发生真实执行异常则中止后续分组并将其标为 `not_run`。
-  - 明确接受 `svn patch` 原生局限（无完整三方合并、不登记 `.svn/wc.db` `C` 状态、不阻止提交），交由操作者在原生 SVN 工作副本直接检查、修改、清理 `.svnpatch.rej` 并提交。
+| 来源与目标 | 默认行为 | 指定 `--force` 后 |
+| --- | --- | --- |
+| 删除，目标普通文件为 `!` | 拒绝并告警 `delete_missing` | 仅对确认的文件执行 `svn delete`，记录完成的动作 |
+| 删除，目标有本地修改或已 `svn add` | 即便内容等于 Git 前像也拒绝并告警 `delete_vs_edit` | 删除指定文件，核验磁盘和 SVN 状态 |
+| 删除，目标文件已为 `D` 且无保留内容 | 已满足删除，无需写入 | 同左 |
+| 普通修改清空非空受控文件 | 拒绝并告警 `empty_edit_onto_nonempty` | 保留原生三方合并，重叠修改登记文本冲突。无独立强覆动作 |
+| 新增空文件遇到非空同名文件 | 拒绝并告警 `empty_add_onto_nonempty`，已删残留按其删除状态告警 | 完成 `truncate_empty_add` 后记录强覆动作 |
+| 修改遇到 `--keep-local` 文件 | 拒绝并告警 | 恢复 SVN 登记，保留本地字节，再按真实前像做原生三方合并 |
+
+恢复保留文件前，先在文件同目录创建并同步 `.svnwt-keep-*.bak`，核对原件与副本，再执行 `revert` 和原子回写。回写核验通过才移除副本。中断或恢复失败时查看 `reason` 中的恢复路径。副本独立于临时仓，不参与临时仓清理。
+
+- **预演（`--dry-run`）拆分与用完即删**：
+  - 目标父目录已受控且能直接合并的项使用原生 `svn merge --dry-run`。新目录新增及空前像的同名新增按计划判断。若需要恢复已保留的本地修改，则在单独的临时仓内将工作副本更新至 r1，写入保留内容，用原生 `svn merge --dry-run --ignore-ancestry -c 2` 检查同一组前像、本地内容和后像。预演不改目标。干净返回 `applied`（0），预计冲突返回 `conflicted`（3）。
+  - 在 `finally` 中清理临时仓。Windows 通过扩展路径处理深层 pristine 文件，仅在只读普通文件删除失败时清除只读位。清理失败须核对 `reason`，不得将整个 `.svnwt` 当成缓存删除。
+- **逐类 XML 核验与保守归因**：
+  - 预演按计划动作核验通知，删除需要 `D`，新增需要 `A` / `R`，修改需要 `U` / `G` 或原生文本冲突 `C`。已等于后像的修改允许无通知。正式执行只记录已完成的 `forced` 动作，在查询状态前保存原生错误和冲突路径，再对照前后 XML、摘要和文件内容。保留可确认的冲突，查询失败时在 `reason` 标明尚未复核。证据矛盾、意外删除或冲突、跳过、执行或清理异常均返回 `incomplete`（1），执行中核验失败则停止后续组。
 
 ### 3. `svn -> worktree`（局部 `BASE == R` 核验 + 原生 `git cherry-pick --no-commit`）
 
@@ -81,21 +95,18 @@ svnwt merge svn feature-a --path src/module
   "source": "feature-a",
   "target": "svn",
   "dry_run": false,
+  "force": false,
   "status": "applied",
   "files": ["app.txt"],
   "conflicts": [],
-  "rejected": [],
-  "reject_files": [],
-  "skipped": [],
+  "forced": [],
   "groups": [
     {
       "path": ".",
       "status": "applied",
       "files": ["app.txt"],
       "conflicts": [],
-      "rejected": [],
-      "reject_files": [],
-      "skipped": []
+      "forced": []
     }
   ]
 }
@@ -103,13 +114,13 @@ svnwt merge svn feature-a --path src/module
 
 | `status` | 含义 | CLI 退出码 |
 | --- | --- | :---: |
-| `applied` | 确认全部应用成功（或 SVN `--dry-run` 预演零拒绝/零跳过） | `0` |
+| `applied` | 确认全部应用成功（或 SVN `--dry-run` 预演零冲突） | `0` |
 | `planned` | Git `--dry-run` 只读执行计划与前置检查通过 | `0` |
-| `conflicted` | Git 仅出现已确认的原生冲突（`UU` / `AA` 等） | `3` |
-| `rejected` | 前置检查拒绝，或显式预演确认会删除计划外路径而触发安全保护。正式应用未启动 | `1` |
-| `incomplete` | 正式应用或 SVN 预演存在拒绝、跳过、执行错误、部分未执行或结果无法确认。伴随错误的 Git 冲突保留在 `conflicts` | `1`（SVN 预演原为 `0`） |
+| `conflicted` | Git 或 SVN 仅出现已确认的原生冲突（含 SVN `--dry-run` 冲突预测） | `3` |
+| `rejected` | 前置检查拒绝，或常规模式遇结构性冲突告警整批拦截（详见 `warnings`）。正式应用未启动 | `1` |
+| `incomplete` | 正式应用或 SVN 预演存在执行错误、核验缺失、意外树/属性冲突、部分未执行或清理/解锁失败。伴随错误的已知冲突与已完成 `forced` 均保留 | `1` |
 
-捕获 Ctrl+C 时退出码优先为 `130`，在可输出的 JSON 中附带 `interrupted: true`。正式应用启动后整体为 `incomplete`，已完成组保留结果，执行中组标为 `incomplete`，尚未执行的组为 `not_run`。预演务必检查 `dry_run` 字段，退出码 0 不代表已写入。
+捕获 Ctrl+C 时退出码优先为 `130`，在可输出的 JSON 中附带 `interrupted: true`。正式应用启动后整体为 `incomplete`，已完成组保留结果，执行中组标为 `incomplete`，尚未执行的组为 `not_run`。预演务必检查 `dry_run` 字段，退出码 `0` 或 `3` 均不代表已写入。
 
 - **stdout**：仅输出约定 JSON 或 `diff` 原始 Git unified Patch 字节流。
-- **stderr**：输出执行阶段、耗时、完整转发的原生 SVN/Git 输出及关键摘要提示（含 `.svnpatch.rej` 路径与跳过项原始补丁获取提示，不重复重放已输出的原生错误日志）。
+- **stderr**：输出执行阶段、耗时、完整转发的原生 SVN/Git 输出及关键摘要提示（区分冲突预测与正式冲突解决提示、常规模式告警提示 `--force`，不重复重放已输出的原生错误日志）。

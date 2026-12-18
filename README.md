@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 
 A local Git Worktree extension for SVN working copies, exposed via the `svnwt` CLI.
 
-Keep your native SVN working copy as an autonomous workspace for everyday edits, review and commits, isolate parallel tasks and AI coding agents in local Git worktrees, and transfer UTF-8 text deltas across the SVN/Git boundary using native `svn patch` (`worktree -> svn`) and native `git cherry-pick --no-commit` (`svn -> worktree`).
+Keep your native SVN working copy as an autonomous workspace for everyday edits, review and commits, isolate parallel tasks and AI coding agents in local Git worktrees, and transfer UTF-8 text deltas across the SVN/Git boundary using native Foreign-Repository `svn merge` (`worktree -> svn`) and native `git cherry-pick --no-commit` (`svn -> worktree`).
 
 ![svn-worktree architecture](docs/architecture.svg)
 
@@ -20,7 +20,7 @@ Keep your native SVN working copy as an autonomous workspace for everyday edits,
 
 ## Quick Start
 
-Requires Python 3.8+, Git CLI, and SVN CLI (zero third-party Python runtime dependencies; no `svnadmin` runtime requirement).
+Requires Python 3.8+, Git CLI, and SVN CLI (zero third-party Python runtime dependencies; `svnadmin` is required only when running `svnwt merge <worktree> svn`).
 
 Use a UTF-8 locale for non-ASCII SVN paths on Linux and macOS. On Windows, keep SVN paths and arguments ASCII.
 
@@ -43,23 +43,29 @@ cd worktrees/feature-a
 git add -A && git commit -m "implement feature-a"
 cd ../..
 
-# 4. Preview (optional) and deliver the net diff into the native SVN working copy via native `svn patch`
+# 4. Preview (optional) and deliver the net diff into the native SVN working copy via native Foreign-Repository `svn merge`
 svnwt merge feature-a svn --dry-run
 svnwt merge feature-a svn
 
-# 5. Review in SVN (handle any `.svnpatch.rej` files if hunks were rejected) and commit natively
+# 5. Review in SVN (resolve any native SVN `C` conflicts with `svn resolve` / TortoiseSVN) and commit natively
 cd my-project
 svn status && svn diff
 svn commit -m "feat: implement feature-a"
 ```
 
-**CLI contract** — Every `svnwt merge` requires the participating worktree to be aligned with the current local baseline (`svnwt update <name>` first); `--base` is supported only on read-only `svnwt diff`. An SVN preview with rejected hunks, skipped paths or unconfirmed results returns `incomplete` and exits **1**. Check `dry_run`, `status` and `groups` before continuing. An SVN preview can say `applied` without writing. A Git preview returns `planned` after read-only checks and cannot predict conflicts.
+**CLI contract** — Every `svnwt merge` requires the participating worktree to be aligned with the current local baseline (`svnwt update <name>` first); `--base` is supported only on read-only `svnwt diff`. When delivering `worktree -> svn`, `svnwt` performs full 3-way merging with native SVN `C` conflict registration (`status: "conflicted"`, exit code **3**, zero `svn:mergeinfo` pollution; ephemeral delta repositories are cleaned immediately after merge). Unversioned parent directories are added automatically while preserving unrelated untracked siblings, and unversioned `Add vs Add` files are pre-versioned (`--no-auto-props`) so identical files are cleanly added and differing non-empty files become native SVN `C` conflicts. Structural conflicts (`Delete vs Edit`, `Edit vs Delete`, `Edit vs Unversioned`, `D`/`!` targets or ancestors, `keep-local` edits, file/directory type obstructions, or empty-file overwrite of non-empty files) reject the entire batch upfront with zero writes (`status: "rejected"`, exit **1**, structured `warnings`); pass `--force` (`worktree -> svn` only) to authorize verified structural force actions while keeping normal text conflicts as native SVN `C` conflicts. An SVN preview (`--dry-run`) writes nothing, exits **0** (`applied`) when clean or **3** (`conflicted`) when conflicts are predicted. A Git preview returns `planned` (exit **0**) after read-only checks and cannot predict conflicts.
 
-When transferring from SVN (`svnwt merge svn <worktree>` or `svnwt create <name> --from-svn`), the target worktree must be clean and `svnwt` verifies that the affected SVN paths match the current baseline's URL, repository UUID, External layout, and `BASE` content (unrelated mixed-revision files in SVN do not block transfer). Git conflicts alone (`UU`/`AA`/`modify_delete`) exit 3. A concurrent execution failure produces `incomplete` and exits 1 while retaining known conflicts. After Ctrl+C (exit 130), inspect the available group results and the target before retrying.
+**SVN deletion and recovery**
+
+- Scheduling deletion of a missing file (`!`), clearing a non-empty file through an edit, or adding an empty file over a non-empty one requires `--force`. Deleting a locally added or modified file requires `--force` even if its bytes match the incoming preimage (`delete_vs_edit`). A file already scheduled for deletion without local content needs no further action. Edits still use native three-way merging.
+- Missing directories at file targets, missing SVN nodes inside a directory to be removed, unknown node types, binary data and invalid UTF-8 block forced removal. This covers obstructing files and all files inside a directory selected for forced removal, including ignored and unversioned files.
+- Kept edits are previewed in a disposable SVN working copy. Before reverting a `--keep-local` file, the tool saves a verified sibling backup. If restoration fails or is interrupted, inspect `reason` and preserve the `.svnwt-keep-*.bak` file. Check the working copy before retrying. Native conflict paths remain in the result if a subsequent status query fails.
+
+When transferring from SVN (`svnwt merge svn <worktree>` or `svnwt create <name> --from-svn`), the target worktree must be clean and `svnwt` verifies that the affected SVN paths match the current baseline's URL, repository UUID, External layout, and `BASE` content (unrelated mixed-revision files in SVN do not block transfer). Isolated native conflicts in either direction exit **3** (`status: "conflicted"`). A concurrent execution failure produces `incomplete` and exits **1** while retaining known conflicts and completed `forced` actions. After Ctrl+C (exit **130**), inspect the available group results and the target before retrying.
 
 SVN transfers keep the selected paths even when the target branch has renamed a file or directory. An edit to a renamed file can produce a modify/delete conflict at its original path. Check `status`, `files` and `groups` for both `merge` and `create --from-svn`. After an `incomplete` result, inspect the worktree and staged changes before retrying. The new worktree may already exist.
 
-Both directions match `--path` using the source workspace's case rules and keep the original spelling. Before writing to SVN, `svnwt` rejects local property edits on affected files, unresolved property conflicts on those files or their ancestors, and unverified deletions. If actual deletions differ from the plan, inspect `reason` and `groups` before retrying. Only newly confirmed reject files appear in `reject_files`.
+Both directions match `--path` using the source workspace's case rules and keep the original spelling. Before writing to SVN, `svnwt` rejects local property edits (and `BASE` properties on `D`/`!` targets), unresolved property conflicts, sparse working copies (`depth=exclude` / non-`infinity` ancestors), `R` replacements, and (even under `--force`) nested `.git`/`.svn`/`.svnwt` metadata, links/junctions, or External overlaps inside obstructing directories. All `svn add` operations isolate `auto-props`/`svn:auto-props`. If post-merge verification detects unconfirmed paths or unexpected deletions/conflicts, inspect `reason` and `groups` before retrying.
 
 Additional lifecycle commands:
 

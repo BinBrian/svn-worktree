@@ -15,33 +15,47 @@
   - `workspace_paths()` 对规范化路径做双向包含检查，并结合 `os.path.samefile()` 覆盖已存在目录及其祖先的大小写/别名重叠，同时校验 `worktrees` 所有已存在祖先均为目录。
   - `_validate_delta_paths()` 在大小写不敏感目标上同时校验**文件路径**与**每一级祖先目录前缀**的大小写碰撞，以及文件/目录同名互换。
 
-## 2. SVN 边界契约、来源身份与 `svn patch` 数据安全
+## 2. SVN 边界契约、来源身份与 Foreign-Repository `svn merge` 数据安全
 
 - **缺陷类别**：
-  - URL 或本地路径包含 `@`（如 `v@beta`）时，SVN CLI 会把末段解析为 Peg Revision 而报错；
+  - URL 或本地路径包含 `@`（如 `v@beta`）时，SVN CLI 会把末段解析为 Peg Revision 而报错；但 `svn checkout URL@ dest` 的本地目标目录不可追加 `@`，否则会创建字面名含 `@` 的目录；
   - 仅检查 `(dir / ".svn").is_dir()` 会被受控子目录内残留的空 `.svn/` 欺骗，误将子目录当工作副本根目录接管；
   - 原生主工作副本或 External 执行 `svn switch`、被替换为不同 UUID 仓库、或 External 拓扑与基线清单不符时，若不校验会导致差异合错分支；
-  - 目标 SVN 中已计划删除或替换（`D` / `R`）的祖先目录或目标文件本身若直接运行 `svn patch`，会将已删路径静默恢复为 `R` 或绕过原有文件属性保护；目标 SVN 存在未提交本地移动（`moved-to`/`moved-from`）时，`svn patch` 会沿移动关系改写目标文件并绕过原路径属性/二进制校验；大小写不敏感平台上 `status_map` 的大小写别名（如 `D Dir` 与 `dir/add.txt`）会绕过精确键查询；独立 CR（`\r`）换行会破坏 SVN 补丁语义；
-  - `svn patch` 执行文件删除时可能静默删掉本地有未提交修改的版本化文件，或在删掉目录内最后一个文件时顺带删除该 SVN 目录；多 WC 合并若在首个 WC 写入后才准备后续补丁，会误报为未写入或中途失败；正式写入开始后若临时补丁目录清理抛出 `OSError`，若直接外抛会被 CLI 误归类为 `rejected` 并丢失已完成分组结果；
-  - SVN 1.15 中 `svn patch` 遇 `rejected hunk` 或 `Skipped` 仍返回退出码 `0`，且 `.svnpatch.rej` 默认被 SVN 忽略不可见；`C`/`D` 通知若用 `\s+` 或 `.strip()` 解析会丢失文件名前导空格；简单前缀匹配还会将 `app.txt.bak.svnpatch.rej` 误归属给 `app.txt`。
-- **防护实现**（[svn.py](../src/svnwt/svn.py)、[project.py](../src/svnwt/project.py)、[patch.py](../src/svnwt/patch.py)）：
-  - 所有传给 SVN 的本地路径及远端 `svn info` URL 统一追加尾随 `@`（固定 revision 检出时追加 `@<rev>`）。
-  - POSIX 下 `svn patch` 的删除预检、预演和正式应用均保留调用方的字符编码。只将消息语言设为英文，避免 `LC_ALL=C` 使中文文件名触发 `E000022`。Windows CI 使用 SlikSVN 1.14.5，保留重复拒绝时对新增编号 `.svnpatch.rej` 文件的核查。
-  - 通过 `svn_api.wc_root_info()` 复用原生 `svn info --xml` 的 `wc-info/wcroot-abspath`，并以 `os.path.samefile()` 验证目录本身即为工作副本根。
-  - `state.json` 冻结绑定 `url` + `repository_uuid`；`sync`、`doctor` 及 `merge -> svn` 校验主树与所有受影响 External 的身份与拓扑，拒绝已 `svn switch` 的子路径与未登记嵌套 `.svn`。
-  - `status_map_from_doc()` 使用工作副本内的词法相对路径而非对条目调用 `resolve()`，避免未受控 Junction/软链将其 `unversioned` 状态覆盖到指向的真实受控目录并绕过删除前像保护。
-  - `worktree -> svn` 在大小写不敏感目标上结合逐段缓存 `os.scandir`（覆盖干净受控目录）与 casefold 状态索引（覆盖已删目录）拒绝任意大小写别名碰撞，在单次祖先遍历中完成目标安全检查（`wc-locked`、`switched`、冲突、本地移动 `moved-to`/`moved-from`、无独立 CR 换行、祖先目录及目标文件本身无计划 `deleted`/`replaced`、无文件/目录类型障碍、无目标二进制/非 UTF-8 文件与 SVN 文件属性、拒绝空文件新增落到已有非空受控文件、删除目标版本化文件前像字节一致），随后完成全部分组补丁生成以及仅针对含删除分组的原生 `svn patch --dry-run` 空目录删除守卫，全部通过后再启动正式 `svn patch`；正式写入开始后的任意异常（含拒绝文件扫描、临时目录清理异常，以及对非 `rejected` 结果的锁释放异常）均保守标为 `incomplete` 并保留已确认的分组、文件、拒绝与跳过信息；解析原生 `C`/`A`/`R`/`D` 通知时按固定 10 列前缀保留前导空格，并通过每父目录 $O(1)$ 分桶缓存精确匹配 `.svnpatch.rej` / `.<digits>.svnpatch.rej`（排除同批实际新增的版本化文件），存在任何拒绝或跳过均标为 `incomplete` 并返回非 0 退出码。
+  - 临时 SVN 仓在纯新增场景下若 `r1` 为空提交会触发 `E160006`；`svn merge --dry-run` 遇到尚未创建的新增目录会抛 `E155010` 并中断同组剩余文件的冲突预测；
+  - 客户端 `auto-props` 与仓库继承型 `svn:auto-props` 会在普通 `svn add` 时自动注入 `svn:eol-style`/`svn:keywords` 等属性，破坏纯文本无属性契约；
+  - 稀疏工作副本（`depth=exclude` 或祖先目录 `depth=empty`/`files`/`immediates`）在普通 `svn status --xml` 中不可见，易被误判为远端已删或目标不存在；
+  - `svn delete --keep-local` 后重新编辑的文件若直接 `svn revert` 会覆写保留内容；已计划删除 `D` 或缺失 `!` 的文件直接调工作树 `svn proplist` 会失败，需通过 `proplist -r BASE` 防止 `--force` 绕过原有文件属性保护；
+  - `--force` 强删障碍目录时，若复用带根部 `.git` 文件例外的 worktree 检查会误删 Git linked worktree，跳过符号链接/Junction 会漏检逃逸链接，`svn delete --force` 还会连带删除未受控/忽略兄弟文件；
+  - Windows 上临时 SVN 仓内的 `db/format` 等文件带只读位，直接 `shutil.rmtree` 会触发 `PermissionError`；
+  - `svn merge` 通知行按固定 5 列前缀（4 状态列 + 1 空格）输出，若使用 `\s+` 或 `.strip()` 会丢失文件名前导空格。
+- **防护实现**（[svn.py](../src/svnwt/svn.py)、[project.py](../src/svnwt/project.py)、[svn_merge.py](../src/svnwt/svn_merge.py)、[files.py](../src/svnwt/files.py)）：
+  - 仅对支持 Peg Revision 的 SVN 参数追加尾随 `@`（固定 revision 检出追加 `@<rev>`），`svn checkout` 本地目录目标不追加 `@`。
+  - POSIX 下 `svn merge` 预演和正式应用均保留调用方字符编码、仅将消息语言设为英文（避免 `LC_ALL=C` 使中文文件名触发 `E000022`）。
+  - 通过 `svn_api.wc_root_info()` 复用原生 `svn info --xml` 的 `wc-info/wcroot-abspath`，并以 `os.path.samefile()` 验证目录本身即为工作副本根；`state.json` 冻结绑定 `url` + `repository_uuid`，校验主树与受影响 External 身份与拓扑。
+  - `status_map_from_doc()` 使用工作副本内词法相对路径，避免未受控 Junction/软链将其 `unversioned` 状态覆盖到真实受控目录。
+  - `worktree -> svn` 先按固定 `payload/` 根目录设计单一计划 `SvnGroupPlan`：前置完成磁盘/状态/External 前缀大小写别名检查、`svn info --xml` 稀疏工作副本检测（祖先 `depth != infinity` 及缺失目标 `depth=exclude`）、全量工作树属性及 `D`/`!` 路径 `-r BASE` 属性检查；全部 `svn add` 统一加 `--no-ignore --no-auto-props` 并复核零属性。
+  - 预演与正式合并按计划拆离临时仓输入（新增/未受控目录项不进预演仓，绝不忽略 `E155010`）；常规模式遇结构性冲突整批前置拒绝并输出 `warnings`；`--force` 强删目录启用严格 `assert_no_nested_vcs(..., allow_root_git_file=False, allow_links=False)` 及整棵子树状态/External/属性检查并预告连带文件，`D`/`!` 祖先采用 `svn revert --depth=empty` 保留兄弟状态，`keep-local` 保留内容保护后送入原生三方合并；执行中每完成一项强覆动作才记入 `group.forced`，合并后结合原生输出、前后 `svn status --xml` 与磁盘字节逐类核验（浅层恢复 `D` 目录后将原 `before_deleted` 祖先下显露的兄弟 `D` 识别为既有删除），并在 `finally` 中调用 `rmtree_readonly()` 立即清理临时仓（正式写入后任意异常/清理/锁释放失败均保守标为 `incomplete`）。
+
+### 删除范围、保留文件与核验失败
+
+- SVN 的 `!` 可能代表整个目录。对缺失文件目标查询节点类型，类型不明、文件目标实际为缺失目录或障碍目录里仍有缺失子项时硬拒绝。仅对确认的普通缺失文件，且用户明确传入 `--force`，才允许把 `!` 变为 `D`。
+- SVN 更新后，本地修改的字节可能恰好等于 Git 删除前像。删除前同时核对 SVN 状态，遇到 `modified` 或 `added` 均视为本地改动。核验已有相同后像时仍须检查实际字节。
+- 计划阶段统一检查实际受影响的文件、文件型祖先和保留内容。强删目录前检查所有连带文件，包括被忽略及未受控文件。二进制或非 UTF-8 一律拒绝。
+- `svn revert` 会覆盖保留文件。恢复前同步同目录备份并校验，原子回写成功且核对字节后再清理。预演保留文件的修改时在隔离工作副本里进行原生三方预演。
+- 预演删除只接受删除通知。正式写入先保存原生冲突证据，状态查询失败仍保留路径，通知与 XML 不符时报告 `incomplete`。既有删除按组预先规范化，每个路径只查询自身和祖先，避免对每个删除项反复扫描全表。
+- Windows 上临时仓 pristine 文件可能超过普通路径长度限制。递归清理使用扩展绝对路径，对只读普通文件仅重试删除，其余错误上报。
+- 回归见 [test_svn_merge_safety.py](../tests/test_svn_merge_safety.py)。
 
 ## 3. Git 用户配置隔离、只读索引安全与子进程管道保护
 
 - **缺陷类别**：
-  - 用户全局 `~/.gitconfig` 或仓库配置中的 `diff.noprefix`、`diff.mnemonicPrefix`、`color.*`、`merge.ff=only`、`core.autocrlf`、`branch.*.mergeOptions`（`--no-commit`/`--squash`）及源码 `.gitattributes`（`binary`、`-diff`、`diff=<driver>`、`text`/`eol`、`filter`）会破坏 Patch 格式、基线字节一致、合并语义，或导致 `svn patch` 静默漏传文本改动；
+  - 用户全局 `~/.gitconfig` 或仓库配置中的 `diff.noprefix`、`diff.mnemonicPrefix`、`color.*`、`merge.ff=only`、`core.autocrlf`、`branch.*.mergeOptions`（`--no-commit`/`--squash`）及源码 `.gitattributes`（`binary`、`-diff`、`diff=<driver>`、`text`/`eol`、`filter`）会破坏 Patch 格式、基线字节一致、合并语义，或导致文本差异静默漏传；
   - 只读命令触发 Git 隐式刷新 `index` 会修改 `.git/index` 并与并发写操作竞争；
   - 子进程因配置错误或拒绝提前退出时向 stdin 写入大补丁可能触发 `BrokenPipeError` / `EINVAL`，且多线程转发输出在展示流损坏（如 broken stderr pipe）时容易丢输出或卡死管道，或在 CLI 摘要中重复重放原生 stderr。
 - **防护实现**（[process.py](../src/svnwt/process.py)、[files.py](../src/svnwt/files.py)、[patch.py](../src/svnwt/patch.py)、[project.py](../src/svnwt/project.py)、[cli.py](../src/svnwt/cli.py)）：
   - `git()` 清除环境变量 `GIT_*`，强制注入固定 `-c` 配置（含 `core.commentChar=#`）并在 `update` 中显式传递 `--commit --no-squash --ff --no-edit --no-overwrite-ignore`；基线仓与补丁临时仓通过安全原子写将 `* -text -eol -filter -ident -working-tree-encoding` 写入 `.git/info/attributes`（不全局覆盖 `diff`/`merge`，避免破坏用户在 worktree 中的原生 `git diff`/`git merge` 行为）；提取与生成补丁统一传入 `--text --no-ext-diff --no-textconv`，按 `\n` 严格切分补丁行并通过 `_verify_generated_patch()` 校验全部预期路径与 hunk 覆盖，缺失即显式失败。
   - 只读命令统一传入 `no_optional_locks=True`（`git --no-optional-locks` + `GIT_OPTIONAL_LOCKS=0`）。
-  - `run_capture()` 采用无线程 `subprocess.run()` 完整捕获 `stdout`/`stderr`（原生处理 stdin 提前关闭）并在完成后通过容错 `write_progress()` 转发输出，展示流为 `None`、已关闭（`ValueError`）或管道损坏（`OSError`）时绝不损坏捕获结果；CLI 将 `execute()` 与 stdout JSON 输出异常隔离，并在正式合并后的锁释放异常时仅将非 `rejected` 结果保守升级为 `incomplete` 并保留结果明细（绝不覆写前置零写入的 `rejected` 结果），避免执行完成后误报或二次崩溃；摘要不再重放已输出的原生 stderr，恢复与跳过路径提示在传入 `-C` 时保留转义 `-C`、使用 `--path=<arg>` 并在 Windows 采用 PowerShell 单引号字面量转义（覆盖 `$`、`@` 等特殊字符，防止 `$var` 展开、`--base @` 语法错误及 `-C @proj` 参数展开/splatting）。
+  - `run_capture()` 采用无线程 `subprocess.run()` 完整捕获 `stdout`/`stderr`（原生处理 stdin 提前关闭）并在完成后通过容错 `write_progress()` 转发输出，展示流为 `None`、已关闭（`ValueError`）或管道损坏（`OSError`）时绝不损坏捕获结果；CLI 将 `execute()` 与 stdout JSON 输出异常隔离，并在正式合并后的锁释放异常时仅将非 `rejected` 结果保守升级为 `incomplete` 并保留结果明细（绝不覆写前置零写入的 `rejected` 结果），避免执行完成后误报或二次崩溃；摘要不再重放已输出的原生 stderr，恢复命令提示与 CLI 参数转义辅助在传入 `-C` 时保留转义 `-C`、对路径使用 `--path=<arg>` 并在 Windows 采用 PowerShell 单引号字面量转义（覆盖 `$`、`@` 等特殊字符，防止 `$var` 展开、`--base @` 语法错误及 `-C @proj` 参数展开/splatting）。
 
 ## 4. 隐藏脏状态、嵌套版本库与写入结果归因
 
@@ -55,7 +69,7 @@
   - `extract_deltas()` 在调用 `git diff-index` 前即按选定路径检查 `git ls-files -v -z`，拦截来源端 `assume-unchanged` / `skip-worktree` 隐藏修改；`svn -> worktree` 先在 `_check_target()` 要求目标 worktree 合法注册、工作区完全干净（无进行中操作、无未合并项、无隐藏索引标记、无未提交/未跟踪改动）且已对齐当前本地基线（`W == R`），再通过 `verify_source_matches_baseline()` 局部核验受影响路径的 External 身份/拓扑及 SVN `BASE` 字节与当前基线 `R` 一致，随后在 `apply_to_worktree()` 检查受影响目标路径无磁盘/索引大小写碰撞、无目录/父路径障碍、无本地忽略文件冲突且目标已提交索引 blob 为有效 UTF-8 文本，正式应用通过一次性临时索引构造基于 `R` 的提交并调用原生 `git cherry-pick --no-commit`（绝不触碰 `.svnwt/repo` 工作树及主 `.git/index`），最后通过 `git ls-files -u -z` 阶段编号归类新增冲突。`create --from-svn` 在创建 worktree 前额外核验基线树大小写碰撞与非空匹配，前置失败绝不创建分支或目录。
   - `update` 遇冲突时保留原生 Git `MERGE_HEAD` 与 `MERGE_MSG`（不篡改 `MERGE_MSG`，也不在 `state.json` 保存易漂移的 `pending_update`）；`update --continue` / `--abort` 以原生 `MERGE_HEAD` 为唯一真相源，校验其为单提交、属于基线祖先链（`merge-base --is-ancestor`）、晚于记录 `base` 且具备有效清单，拒绝接管用户业务分支合并，`--continue` 使用 `--cleanup=strip` 并精准推进 `base` 到实际合入的基线提交。
   - 仅传 `merge.renames=false` 时，Git 仍可能将选中的旧路径改写到目标分支的新路径，甚至覆盖新目录下的本地忽略文件。传递时显式设置 `merge.renames=false`、`merge.directoryRenames=false` 及 `--strategy=recursive -Xno-renames`。写后按原始路径复核暂存与冲突范围，出现选区外路径时报告 `incomplete`。回归用例须同时检查忽略文件的内容及 `git reset --merge` 后的现场。
-  - `merge` 从构造临时提交或执行正式 `svn patch` 开始记录写入，`create --from-svn` 从创建 worktree 开始记录。此后的任何非冲突失败、异常或临时目录清理失败一律保守归类为 `incomplete` 并保留已完成分组结果，不使用状态码启发式误报为 `rejected`。
+  - `merge` 从构造临时提交或开始执行目标写入（预版本化/强覆/正式 `svn merge`）起记录写入，`create --from-svn` 从创建 worktree 开始记录。此后的任何非冲突失败、异常或临时目录清理失败一律保守归类为 `incomplete` 并保留已完成分组结果，不使用状态码启发式误报为 `rejected`。
 
 ## 5. 项目发现与内部元数据完整性
 
@@ -71,9 +85,9 @@
 ## 6. 差异选择与结果核查
 
 - 路径筛选和安全检查共享 `PathSelection`。大小写折叠只用于匹配，传递保留原始拼写。用 `Src` 和 `SrcExtra` 验证目录边界，避免读取后再次按严格拼写过滤。
-- SVN 以预期文件和通知核对覆盖情况。独立的拒绝片段、跳过、冲突统计或缺失通知均不能判定全部成功。未知数量保持未知。
+- SVN 结合原生输出、前后 `svn status --xml` 与磁盘字节逐类核验成功证据。独立冲突统计、意外树/属性冲突、`Skipped` 或缺失证据均不能判定全部成功。既有无关冲突不归因于本次合并。
 - `svn -> worktree` 与 `create --from-svn` 局部核验受影响路径的 SVN `BASE` 与当前基线 `R` 字节一致、目标 worktree 干净且对齐 `R`。仅原生冲突返回 `conflicted`（识别并排除 `cherry-pick` 冲突预期行 `error: could not apply <commit>...`），同时存在其他执行错误时保留冲突并报告 `incomplete`。异常和中断沿用同一份分组记录。
 - Git 来源在大小写不敏感时给 literal pathspec 加 `icase`，使隐藏状态检查和补丁范围一致。两个原生输出流均纳入错误判定。
-- SVN 的工作属性列表可能因本地删除而为空。检查目标文件属性状态和祖先属性冲突，避免覆盖本地修改。删除范围在预检和正式输出中分别核对。历史拒绝文件不能作为本次拒绝的证据。
+- SVN 的工作属性列表可能因本地计划删除（`D`）或缺失（`!`）而无法从工作树直接读取：对现存受控节点检查工作属性，对 `D`/`!` 目标、祖先及强删子树中的已删节点改用 `svn proplist -r BASE` 核验原有属性并检查属性冲突，所有新增目录与文件统一传入 `--no-auto-props` 并复核零属性。删除范围在预演输出与正式前后状态中分别核对，禁止计划外删除。
 
 回归用例见 [test_transfer_reliability.py](../tests/test_transfer_reliability.py)。

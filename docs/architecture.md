@@ -27,14 +27,14 @@
 ### 4. 差异传递与差异解决分离
 
 - `svnwt` 负责差异提取、路径映射、必要数据安全校验、调用目标端原生工具及如实报告结果；冲突解决、备份、撤销、验证与正式提交完全交由操作者与原生 VCS。
-- 允许 SVN 与 Git 保留各自原生能力边界：`svnwt merge` 仅跨越 SVN/Git 边界传递差异且要求参与 worktree 已对齐当前本地基线（`worktree -> svn` 调用原生 `svn patch`，`svn -> worktree` 在局部核验来源身份与 `BASE == R` 后调用原生 `git cherry-pick --no-commit`）；直接 `worktree -> worktree` 合并显式拒绝，各 worktree 共享 `.svnwt/repo` 与本地 `svnwt/<name>` 分支，worktree 间协作请直接使用原生 Git（如 `git merge svnwt/<source>`、`git cherry-pick`），或用 `svnwt diff <source>` 导出净差异。
-- 差异传递不追求跨工作副本事务原子性，但必须如实区分未写入拒绝（`rejected`）、全部应用（`applied`）、Git 原生冲突（`conflicted`）与部分完成/拒绝/跳过/异常（`incomplete`）。
+- 允许 SVN 与 Git 保留各自原生能力边界：`svnwt merge` 仅跨越 SVN/Git 边界传递差异且要求参与 worktree 已对齐当前本地基线（`worktree -> svn` 通过一次性微型临时 SVN 仓执行 Foreign-Repository `svn merge` + 前置 `unversioned` 编排 + 显式 `--force` 放行结构冲突；`svn -> worktree` 在局部核验来源身份与 `BASE == R` 后调用原生 `git cherry-pick --no-commit`）；直接 `worktree -> worktree` 合并显式拒绝，各 worktree 共享 `.svnwt/repo` 与本地 `svnwt/<name>` 分支，worktree 间协作请直接使用原生 Git（如 `git merge svnwt/<source>`、`git cherry-pick`），或用 `svnwt diff <source>` 导出净差异。
+- 差异传递不追求跨工作副本事务原子性，但必须如实区分未写入拒绝（`rejected`）、全部应用（`applied`）、原生冲突（`conflicted`，退出码 `3`）与部分完成/核验异常（`incomplete`）。
 
 ### 5. 映射仅存在于边界
 
 - 来源映射仅作用于 SVN / Git 边界的基线构建、来源追溯与差异分发，进入 worktree 后统一遵循 Git 语义。
 - 初始化时只需指定已有原生 SVN 主工作副本路径，远端 URL、UUID 与 External 均由工具自动发现；每次构建基线快照时自动留存来源清单（主树及各 External 的相对路径、UUID、URL、Revision，以及 External 是否固定版本与定义），基线内容严格源自远端已提交版本。
-- 合入 SVN 工作副本时，由适配层按主树与各目录型 External 校验来源身份并拆分原生补丁。
+- 合入 SVN 时，适配层按主工作副本与各目录型 External 校验来源身份，将文件差异按所属工作副本分组，分别规划并执行原生合并。
 
 ## 目录结构
 
@@ -60,14 +60,14 @@ Project/
 
 ## 首版范围与限制
 
-差异传递沿用同一份文件差异清单。来源端负责筛选和读取，目标端负责安全检查、分组及原生执行，单次调用的内存上下文汇总已知结果。预演的 `incomplete` 与正式应用一样退出 1。Git 原生冲突伴随执行错误时保留冲突并报告 `incomplete`。中断时尽量保留现场信息并退出 130。详见[结果结构与退出码](subsystems/patch-exchange.md#结果结构与退出码)。
+差异传递沿用同一份文件差异清单。来源端负责筛选和读取，目标端负责安全检查、分组及原生执行，单次调用的内存上下文汇总已知结果。预演的 `incomplete` 与正式应用一样退出 1。Git 或 SVN 原生冲突伴随其他执行错误或核验异常时，均保留已知冲突并保守报告 `incomplete`。中断时尽量保留现场信息并退出 130。详见[结果结构与退出码](subsystems/patch-exchange.md#结果结构与退出码)。
 
-- **运行依赖**：Python 3.8+、Git CLI 与 SVN CLI（运行时零第三方 Python 依赖，不依赖 `svnadmin`）。
+- **运行依赖**：Python 3.8+、Git CLI 与 SVN CLI（运行时零第三方 Python 依赖；仅执行 `svnwt merge <worktree> svn` 时延迟要求本机 `svnadmin` 可用）。
 - **内容范围**：差异交换仅支持普通 UTF-8 文本文件增删改（含空文件）；基线可保留既有二进制文件，二进制修改在传递前拒绝。
 - **目录与特殊节点**：支持目录型 External 自动发现（含多级目录与嵌套 External）；文件型 External、符号链接（`svn:special`）、Git 子模块/嵌套 `.git`、纯空目录、SVN 目录删除及单次补丁内文件/目录同名互换均超出首版范围。
 - **元数据与重命名**：SVN 属性、复制/移动历史及权限变更暂未纳入首版（涉及已有文件属性的内容交换保守拒绝）；worktree 文件重命名按删除加新增迁移。
 - **路径与平台**：Windows 下涉及 `svn` 的路径与参数限 ASCII（仅涉及 Git worktree 的操作支持 UTF-8 中文路径）；完整跨平台验证与复杂认证环境以 CI 矩阵和实际环境为准。
-- **原生差异行为**：`svnwt merge` 仅支持跨 SVN/Git 边界传递且要求参与 worktree 已对齐当前本地基线（`worktree -> worktree` 显式拒绝，退出码 `1`，应使用原生 Git；`--base` 仅保留于 `svnwt diff`）。`worktree -> svn` 沿用 `svn patch` 原生行为（不具备三方合并，不登记 SVN 原生 `C` 状态，遇拒写 `.svnpatch.rej` 并由 `svnwt` 显式汇报与返回非 0 退出码）；`svn -> worktree` 要求目标 worktree 工作区干净且局部核验受影响路径的 SVN `BASE` 与当前基线一致，随后通过一次性临时索引构造基于基线的提交并执行原生 `git cherry-pick --no-commit`（暂存变更并在冲突时登记 Git `UU`/`AA`/`modify_delete` 状态、返回退出码 `3`）。`svnwt create <name> [--sync] [--from-svn [--path ...]]` 支持同步后建仓或直接将选定 SVN 改动迁入新建 worktree。
+- **原生差异行为**：`svnwt merge` 仅支持跨 SVN/Git 边界传递且要求参与 worktree 已对齐当前本地基线（`worktree -> worktree` 显式拒绝，退出码 `1`，应使用原生 Git；`--base` 仅保留于 `svnwt diff`）。`worktree -> svn` 采用 Foreign-Repository `svn merge`（固定 `payload/` 根的一次性微型临时 SVN 仓，合并后即刻清理，零 `svn:mergeinfo` 污染）+ 前置 `unversioned` 编排：实现真正三方合并与 SVN 原生文本冲突 `C` 登记（`status: "conflicted"`，退出码 `3`），未受控父目录自动纳入 `A` 并保留无关 `?` 文件，未受控 `Add vs Add` 先版本化（同内容直接完成、双方非空且内容不同时转原生 `C`）；保留文件的编辑在临时工作副本中预演三方合并，正式恢复前保存可核查的同目录副本。结构性冲突默认整批前置拒绝并输出 `warnings`，仅传 `--force` 时放行（普通文本冲突始终保持原生 `C`，绝不透传 `svn merge --force`）。`svn -> worktree` 要求目标 worktree 工作区干净且局部核验受影响路径的 SVN `BASE` 与当前基线一致，随后通过一次性临时索引构造基于基线的提交并执行原生 `git cherry-pick --no-commit`（暂存变更并在冲突时登记 Git `UU`/`AA`/`modify_delete` 状态、返回退出码 `3`）。`svnwt create <name> [--sync] [--from-svn [--path ...]]` 支持同步后建仓或直接将选定 SVN 改动迁入新建 worktree。
 
 环境配置说明：SVN 默认沿用现有客户端配置并以非交互方式运行；需指定独立配置目录时设置环境变量 `SVNWT_SVN_CONFIG_DIR`（Windows 沙箱本地测试可设为 `NUL`）。
 
