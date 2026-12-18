@@ -1,4 +1,4 @@
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch as mock_patch
 
 from svnwt.cli import _cli_prefix, _quote_cli_arg, main as cli_main
+from svnwt.config import is_link
 from svnwt.patch import merge
 from svnwt.process import Error, git, svn, svn_capture
 from svnwt.project import Project
@@ -424,16 +425,15 @@ class SvnMergeTests(SvnwtTestCase):
                 created_link = True
             except OSError:
                 created_link = False
+        # Exercise the real junction detector whenever the platform allows it.
+        link_check = nullcontext()
         if not created_link:
             link_sub.mkdir()
+            link_check = mock_patch("svnwt.files.is_link", side_effect=lambda p: p == link_sub or is_link(p))
         try:
-            real_is_link = os.path.islink
-            with mock_patch(
-                "svnwt.files.is_link",
-                side_effect=lambda p: True if (not created_link and Path(p) == link_sub) else real_is_link(p),
-            ):
-                with self.assertRaisesRegex(Error, "symbolic link or junction"):
-                    merge(self.project, "a", "svn", paths=["obsdir"], force=True)
+            with link_check, self.assertRaisesRegex(Error, "symbolic link or junction"):
+                merge(self.project, "a", "svn", paths=["obsdir"], force=True)
+            self.assertTrue(link_sub.is_dir())
             self.assertEqual((outside_target / "precious.txt").read_bytes(), b"precious outside\n")
         finally:
             if created_link and os.name != "nt":

@@ -96,13 +96,15 @@ class SvnMergeSafetyTests(SvnwtTestCase):
 
         def stop_after_revert(cwd, *args, **kwargs):
             output = svn(cwd, *args, **kwargs)
-            if cwd == self.svn_path and args[0] == "revert":
+            # The CLI resolves the project root, which may alias the test's temp directory.
+            if args[0] == "revert" and self.svn_path.samefile(cwd):
                 raise KeyboardInterrupt
             return output
 
         with patch("svnwt.svn_merge.svn", side_effect=stop_after_revert):
             code, result, _ = self.transfer("--force")
-        self.assertEqual((code, result["status"]), (130, "incomplete"))
+        self.assertEqual((code, result["status"]), (130, "incomplete"), result)
+        self.assertTrue(result["interrupted"])
         self.assertEqual(result["forced"], [])
         self.assert_recovery_copy(result, kept)
 
