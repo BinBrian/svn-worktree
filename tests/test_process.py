@@ -242,9 +242,9 @@ sys.exit(0 if flag.exists() else 3)
                 def fake_exec(args, _status=status, _dry_run=dry_run):
                     sys.stderr.write("error: app.txt: does not match index\n")
                     return {
-                        "source": "svn", "target": "a", "dry_run": _dry_run,
+                        "source": "svn", "target": "a", "dry_run": _dry_run, "force": False,
                         "status": _status,
-                        "files": ["app.txt"], "conflicts": [], "rejected": [], "reject_files": [], "skipped": [],
+                        "files": ["app.txt"], "conflicts": [], "forced": [],
                         "reason": "error: app.txt: does not match index",
                         "groups": [],
                     }

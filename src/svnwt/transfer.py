@@ -26,9 +26,7 @@ class GroupResult:
     files: List[str]
     status: str = "not_run"
     conflicts: List[dict] = field(default_factory=list)
-    rejected: List[str] = field(default_factory=list)
-    reject_files: List[str] = field(default_factory=list)
-    skipped: List[dict] = field(default_factory=list)
+    forced: List[dict] = field(default_factory=list)
     reason: Optional[str] = None
 
     def add_reason(self, message):
@@ -44,12 +42,13 @@ class Transfer:
     target: str
     dry_run: bool
     files: List[str]
+    force: bool = False
     groups: List[GroupResult] = field(default_factory=list)
     current: Optional[GroupResult] = None
     execution_started: bool = False
     interrupted: bool = False
     errors: List[str] = field(default_factory=list)
-    warnings: List[str] = field(default_factory=list)
+    warnings: List[dict] = field(default_factory=list)
 
     def prepare(self, path, files):
         group = GroupResult(path, files)
@@ -67,7 +66,7 @@ class Transfer:
         return self.execution_started and not self.dry_run
 
     def finish(self, group):
-        if group.reason or group.rejected or group.skipped:
+        if group.reason:
             group.status = "incomplete"
         elif group.conflicts:
             group.status = "conflicted"
@@ -75,7 +74,16 @@ class Transfer:
             group.status = self._success()
         self.current = None
 
-    def fail(self, exc, *, policy_rejection=False):
+    def reject_all(self, reason, warnings=()):
+        for warning in warnings:
+            self.warnings.append(warning)
+        if self.groups:
+            for group in self.groups:
+                group.status = "rejected"
+        self.errors.append(reason)
+        self.current = None
+
+    def fail(self, exc):
         if isinstance(exc, KeyboardInterrupt):
             self.interrupted = True
             message = "Interrupted; inspect the target before retrying"
@@ -83,8 +91,7 @@ class Transfer:
             message = str(exc) or type(exc).__name__
         if self.current is not None:
             group = self.current
-            rejected = not self.execution_started or (policy_rejection and not self.write_started)
-            group.status = "rejected" if rejected else "incomplete"
+            group.status = "incomplete" if self.execution_started else "rejected"
             group.add_reason(message)
             self.current = None
         else:
@@ -105,12 +112,16 @@ class Transfer:
 
     def result(self):
         payload = {
-            "source": self.source, "target": self.target, "dry_run": self.dry_run,
-            "status": self._status(), "files": self.files,
+            "source": self.source,
+            "target": self.target,
+            "dry_run": self.dry_run,
+            "force": self.force,
+            "status": self._status(),
+            "files": self.files,
+            "conflicts": [item for group in self.groups for item in group.conflicts],
+            "forced": [item for group in self.groups for item in group.forced],
             "groups": [group.payload() for group in self.groups],
         }
-        for key in ("conflicts", "rejected", "reject_files", "skipped"):
-            payload[key] = [item for group in self.groups for item in getattr(group, key)]
         reasons = [group.reason for group in self.groups if group.reason]
         if reasons or self.errors:
             payload["reason"] = "; ".join(dict.fromkeys(reasons + self.errors))

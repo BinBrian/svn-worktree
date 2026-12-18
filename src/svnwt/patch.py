@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 from typing import Dict, List, Optional, Set
 
-from . import git_apply, svn as svn_api, svn_patch
+from . import git_apply, svn as svn_api, svn_merge
 from .config import contained
 from .files import PathSelection, changes, clear_code, init_git, is_case_insensitive, text_change, write_tree
 from .process import Error, blobs, chunk_args, git
@@ -338,26 +338,34 @@ def _validate_merge_pair(source: str, target: str):
         )
 
 
-def merge(project, source: str, target: str, paths=(), dry_run: bool = False) -> dict:
+def validate_merge_args(source: str, target: str, *, force: bool = False):
     _validate_merge_pair(source, target)
+    if force and target != "svn":
+        raise Error("--force is only supported when merging into 'svn'")
+
+
+def merge(project, source: str, target: str, paths=(), dry_run: bool = False, force: bool = False) -> dict:
+    validate_merge_args(source, target, force=force)
     root = project.workspace(target)
     baseline = _check_target(project, target, root)
     extracted = extract_deltas(
         project, source, paths=paths, include_patch=False, require_aligned_baseline=(source != "svn")
     )
     files = sorted(d.path for d in extracted.deltas)
-    transfer = Transfer(source, target, dry_run, files)
+    transfer = Transfer(source, target, dry_run, files, force=force)
     if not files:
         return transfer.result()
-    _validate_delta_paths(root, files, is_svn=(target == "svn"))
     try:
+        _validate_delta_paths(root, files, is_svn=(target == "svn"))
         if target == "svn":
-            svn_patch.merge_to_svn(project, extracted, root, transfer, make_patch_from_deltas)
+            svn_merge.merge_to_svn(project, extracted, root, transfer)
         else:
             base_modes = svn_api.verify_source_matches_baseline(project, extracted, baseline)
             git_apply.apply_to_worktree(project, root, extracted.deltas, baseline, base_modes, transfer)
     except (Exception, KeyboardInterrupt) as exc:
         if not transfer.execution_started and not isinstance(exc, KeyboardInterrupt):
+            if isinstance(exc, Error) and not getattr(exc, "files", None):
+                exc.files = files
             raise
         transfer.fail(exc)
     return transfer.result()

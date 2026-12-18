@@ -225,14 +225,14 @@ class TransferReliabilityTests(SvnwtTestCase):
         before = snapshot(self.svn_path)
         for path in ("dir/a.txt", "remove.txt"):
             for flags in ((), ("--dry-run",)):
-                with self.subTest(path=path, flags=flags), patch("svnwt.svn_patch.svn_capture") as run:
+                with self.subTest(path=path, flags=flags), patch("svnwt.svn_merge._build_delta_repo") as build_repo:
                     code, result, _ = self.run_merge("a", "svn", "--path", path, *flags)
-                    run.assert_not_called()
+                    build_repo.assert_not_called()
                     self.assertEqual((code, result["status"]), (1, "rejected"))
                     self.assertIn("propert", result["reason"])
         self.assertEqual(snapshot(self.svn_path), before)
 
-    def test_deletion_needs_preflight_evidence_and_checks_actual_deletions(self):
+    def test_unexpected_svn_deletion_and_unconfirmed_modification_mark_incomplete(self):
         (self.seed / "last").mkdir()
         for name in ("a", "b"):
             (self.seed / "last" / name).write_bytes(b"file\n")
@@ -240,52 +240,58 @@ class TransferReliabilityTests(SvnwtTestCase):
         svn(self.seed, "commit", "-m", "two siblings")
         wt = self.initialize()
         (wt / "last/a").unlink()
-        for output in (b"", b"U         last/a\n"):
-            with patch("svnwt.svn_patch.svn_capture", return_value=CommandResult(0, output, b"")) as run:
-                code, result, _ = self.run_merge("a", "svn")
-                self.assertEqual((code, result["status"]), (1, "rejected"))
-                self.assertEqual(run.call_count, 1)
-                self.assertIn("--dry-run", run.call_args.args)
-                self.assertIn("last/a", result["reason"])
+        (wt / "libs/lib.txt").write_bytes(b"ext edit\n")
 
         def remove_sibling(cwd, *args, **kwargs):
             result = svn_capture(cwd, *args, **kwargs)
-            if "--dry-run" in args:
+            if args and args[0] == "merge" and cwd.resolve() == self.svn_path.resolve():
                 svn(self.svn_path, "delete", "last/b")
             return result
 
-        with patch("svnwt.svn_patch.svn_capture", side_effect=remove_sibling):
+        with patch("svnwt.svn_merge.svn_capture", side_effect=remove_sibling):
             code, result, _ = self.run_merge("a", "svn")
         self.assertEqual((code, result["status"]), (1, "incomplete"))
         self.assertIn("Unexpected SVN deletion", result["groups"][0]["reason"])
-        self.assertIn("last", result["reason"])
-        self.assertEqual(result["files"], ["last/a"])
+        self.assertIn("last/b", result["reason"])
+        self.assertEqual([g["status"] for g in result["groups"]], ["incomplete", "not_run"])
+        self.assertEqual((self.svn_path / "libs/lib.txt").read_bytes(), b"lib v1\n")
 
     def test_preview_failure_keeps_completed_and_unrun_groups(self):
         wt = self.initialize()
         for path in ("app.txt", "fixed/lib.txt", "libs/lib.txt"):
             (wt / path).write_bytes(b"from git\n")
-        responses = [CommandResult(0, b"U         app.txt\n", b""),
-                     CommandResult(1, b"Skipped 'lib.txt'\n", b"svn: failed\n")]
-        with patch("svnwt.svn_patch.svn_capture", side_effect=responses):
+        responses = [
+            CommandResult(0, b"U    app.txt\n", b""),
+            CommandResult(1, b"Skipped 'lib.txt'\n", b"svn: failed\n"),
+        ]
+        real_capture = svn_capture
+
+        def fake_capture(cwd, *args, **kwargs):
+            if args and args[0] == "merge":
+                return responses.pop(0)
+            return real_capture(cwd, *args, **kwargs)
+
+        with patch("svnwt.svn_merge.svn_capture", side_effect=fake_capture):
             code, result, _ = self.run_merge("a", "svn", "--dry-run")
         self.assertEqual((code, result["status"]), (1, "incomplete"))
         self.assertEqual([g["status"] for g in result["groups"]], ["applied", "incomplete", "not_run"])
-        self.assertEqual(result["skipped"][0]["path"], "fixed/lib.txt")
         self.assertIn("svn: failed", result["reason"])
 
-    def test_previous_reject_file_is_not_current_evidence(self):
+    def test_preexisting_unrelated_conflict_is_not_attributed_to_current_merge(self):
         wt = self.initialize()
-        (wt / "app.txt").write_bytes(b"changed\n")
-        old = self.svn_path / "app.txt.2.svnpatch.rej"
-        old.write_bytes(b"old\n")
-        with patch("svnwt.svn_patch.svn_capture", return_value=CommandResult(0, b"C         app.txt\n", b"")):
-            code, result, _ = self.run_merge("a", "svn")
-        self.assertEqual((code, result["status"]), (1, "incomplete"))
-        self.assertEqual(result["rejected"], ["app.txt"])
-        self.assertEqual(result["reject_files"], [])
-        self.assertIn("unconfirmed", result["reason"])
-        self.assertEqual(old.read_bytes(), b"old\n")
+        # Create a real pre-existing conflict on remove.txt via an unrelated merge/update.
+        (self.seed / "remove.txt").write_bytes(b"remote conflict\n")
+        svn(self.seed, "commit", "-m", "remote edit remove")
+        (self.svn_path / "remove.txt").write_bytes(b"local conflict\n")
+        svn(self.svn_path, "update", "--accept=postpone", "remove.txt")
+        self.assertIn(b'item="conflicted"', svn(self.svn_path, "status", "--xml", "remove.txt"))
+
+        # Merging an unrelated file `app.txt` succeeds and MUST NOT misattribute remove.txt's old conflict!
+        (wt / "app.txt").write_bytes(b"first\nclean-app\nthird\n")
+        code, result, _ = self.run_merge("a", "svn", "--path", "app.txt")
+        self.assertEqual((code, result["status"]), (0, "applied"))
+        self.assertEqual(result["conflicts"], [])
+        self.assertEqual((self.svn_path / "app.txt").read_bytes(), b"first\nclean-app\nthird\n")
 
     def test_nested_external_selection_and_reverse_delivery(self):
         external = self.root / "external-seed"
@@ -315,19 +321,25 @@ class TransferReliabilityTests(SvnwtTestCase):
     def test_partial_svn_evidence_never_implies_success(self):
         wt = self.initialize()
         (wt / "app.txt").write_bytes(b"change\n")
-        for evidence in (b">         rejected hunk @@ -1,1 +1,1 @@\n", b"  Text conflicts: 1\n",
-                         b"U         app.txt\n  Property conflicts: 1\n",
-                         b"U         app.txt\n  Tree conflicts: 1\n",
-                         b"Skipped unknown target\n", b"  Skipped paths: 2\n", b""):
-            with self.subTest(evidence=evidence), patch(
-                "svnwt.svn_patch.svn_capture", return_value=CommandResult(0, evidence, b"")
-            ):
+        for evidence in (
+            b"  Text conflicts: 1\n",
+            b"U    app.txt\n  Property conflicts: 1\n",
+            b"U    app.txt\n  Tree conflicts: 1\n",
+            b"Skipped 'app.txt'\n",
+            b"  Skipped paths: 2\n",
+            b"",
+        ):
+            def fake_capture(cwd, *args, _evidence=evidence, **kwargs):
+                if args and args[0] == "merge":
+                    return CommandResult(0, _evidence, b"")
+                return svn_capture(cwd, *args, **kwargs)
+
+            with self.subTest(evidence=evidence), patch("svnwt.svn_merge.svn_capture", side_effect=fake_capture):
                 code, result, err = self.run_merge("a", "svn", "--dry-run")
                 self.assertEqual(result["status"], "incomplete")
                 self.assertEqual(code, 1)
                 self.assertTrue(result["groups"][0]["reason"])
-                self.assertNotIn("0 rejected", err)
-                self.assertNotIn("0 skipped", err)
+                self.assertNotIn("0 conflicts", err)
 
     def test_interrupt_preserves_completed_current_and_pending_groups(self):
         wt = self.initialize()
@@ -335,11 +347,11 @@ class TransferReliabilityTests(SvnwtTestCase):
             (wt / path).write_bytes(b"changed\n")
 
         def interrupt(cwd, *args, **kwargs):
-            if cwd.name == "fixed":
+            if cwd.name == "fixed" and args and args[0] == "merge":
                 raise KeyboardInterrupt
             return svn_capture(cwd, *args, **kwargs)
 
-        with patch("svnwt.svn_patch.svn_capture", side_effect=interrupt):
+        with patch("svnwt.svn_merge.svn_capture", side_effect=interrupt):
             code, result, _ = self.run_merge("a", "svn")
         self.assertEqual((code, result["status"]), (130, "incomplete"))
         self.assertEqual([(g["path"], g["status"]) for g in result["groups"]],

@@ -352,15 +352,15 @@ class WorktreeLifecycleTests(SvnwtTestCase):
                 os.utime(target_file, (info.st_atime, info.st_mtime + 10))
                 before_index = index.read_bytes()
                 before_state = self.project.state_file.read_bytes()
-                expected_reject = cmd == ("merge", "a", "svn", "--dry-run")
+                expected_conflict = cmd == ("merge", "a", "svn", "--dry-run")
                 output = run(
                     [sys.executable, "-m", "svnwt", "-C", self.project_root, *cmd],
-                    cwd=self.project_root, ok=(1,) if expected_reject else (0,),
+                    cwd=self.project_root, ok=(3,) if expected_conflict else (0,),
                 )
-                if expected_reject:
+                if expected_conflict:
                     preview = json.loads(output)
-                    self.assertEqual(preview["status"], "incomplete")
-                    self.assertEqual(preview["rejected"], ["remove.txt"])
+                    self.assertEqual(preview["status"], "conflicted")
+                    self.assertEqual(preview["conflicts"], [{"path": "remove.txt", "type": "content"}])
                 self.assertEqual(self.project.state_file.read_bytes(), before_state)
                 self.assertEqual(index.read_bytes(), before_index)
 

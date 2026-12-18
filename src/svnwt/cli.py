@@ -98,7 +98,11 @@ def parser():
             command.add_argument("target", help="Target workspace name ('svn' or a worktree name; one side must be 'svn')")
             command.add_argument(
                 "--dry-run", action="store_true",
-                help="Preview without writing. SVN rejects or skips exit 1. A Git plan does not predict conflicts.",
+                help="Preview without writing. SVN previews exit 3 on predicted conflicts. A Git plan does not predict conflicts.",
+            )
+            command.add_argument(
+                "--force", action="store_true",
+                help="SVN target only: allow structural force-delete/restore actions reported by preflight warnings (text conflicts remain native SVN C conflicts)",
             )
         command.add_argument("--path", action="append", default=[], help="Filter by path relative to the source workspace root (repeatable)")
         if name == "diff":
@@ -165,7 +169,7 @@ def execute(args):
             project.workspace(args.name)
             stack.enter_context(project.workspace_lock(args.name))
         elif command == "merge" and not args.dry_run:
-            patch._validate_merge_pair(args.source, args.target)
+            patch.validate_merge_args(args.source, args.target, force=args.force)
             project.workspace(args.source)
             project.workspace(args.target)
             for workspace_name in sorted({args.source, args.target}):
@@ -240,9 +244,9 @@ def execute(args):
                 sys.stdout.buffer.write(data)
                 result = None
             elif command == "merge":
-                patch._validate_merge_pair(args.source, args.target)
-                project.workspace(args.target)
-                result = patch.merge(project, args.source, args.target, paths=args.path, dry_run=args.dry_run)
+                result = patch.merge(
+                    project, args.source, args.target, paths=args.path, dry_run=args.dry_run, force=args.force
+                )
             else:
                 raise Error("Unknown command")
     except BaseException:
@@ -279,47 +283,59 @@ def exit_code_for_result(command, result):
 
 def _report_merge_summary(args, result, code):
     status = result.get("status")
+    target = result.get("target")
+    vcs = "SVN" if target == "svn" else "Git"
     if code == 130:
         write_progress("svnwt: interrupted; inspect JSON groups and target before retrying\n")
         return
     if code == EXIT_CONFLICT:
+        count = len(result.get("conflicts", []))
+        if result.get("dry_run"):
+            write_progress(
+                f"svnwt: merge dry-run predicted {count} native {vcs} conflict(s); no files were modified\n"
+            )
+            return
+        resolver = "'svn resolve' or TortoiseSVN" if target == "svn" else "native git tools"
         write_progress(
-            f"svnwt: merge completed with {len(result.get('conflicts', []))} native Git conflict(s); "
-            f"resolve using native git tools\n"
+            f"svnwt: merge completed with {count} native {vcs} conflict(s); resolve using {resolver}\n"
         )
         return
-    if result.get("dry_run"):
-        if status == "rejected":
-            write_progress("svnwt: merge dry-run rejected; see JSON output for details\n")
-        elif status == "incomplete":
-            write_progress("svnwt: merge dry-run incomplete; inspect JSON reason, groups and known paths\n")
-        return
+    warnings = result.get("warnings") or []
+    forced = result.get("forced") or []
+    dry_run = bool(result.get("dry_run"))
+    prefix = "merge dry-run" if dry_run else "merge"
     if status == "rejected":
-        write_progress("svnwt: merge rejected; see JSON output for details\n")
-    elif status == "incomplete":
-        rejected = result.get("rejected") or []
-        reject_files = result.get("reject_files") or []
-        skipped = result.get("skipped") or []
+        if warnings:
+            write_progress(
+                f"svnwt: {prefix} rejected with {len(warnings)} structural warning(s); "
+                "inspect JSON warnings or retry with --force\n"
+            )
+        else:
+            write_progress(f"svnwt: {prefix} rejected; see JSON output for details\n")
+        return
+    if dry_run:
+        if status == "incomplete":
+            write_progress("svnwt: merge dry-run incomplete; inspect JSON reason and groups\n")
+        elif status == "applied" and forced:
+            write_progress(
+                f"svnwt: merge dry-run planned {len(forced)} forced structural action(s); no files were modified\n"
+            )
+        return
+    if status == "incomplete":
+        conflicts = result.get("conflicts") or []
         parts = []
-        if rejected:
-            parts.append(f"rejected={', '.join(rejected)}")
-        if reject_files:
-            parts.append(f"reject_files={', '.join(reject_files)}")
-        if skipped:
-            skipped_paths = [item["path"] if isinstance(item, dict) else str(item) for item in skipped]
-            parts.append(f"skipped={', '.join(skipped_paths)}")
+        if conflicts:
+            parts.append(f"conflicts={len(conflicts)}")
+        if forced:
+            parts.append(f"forced={len(forced)}")
         if parts:
-            write_progress(f"svnwt: merge incomplete ({'; '.join(parts)})\n")
+            write_progress(f"svnwt: merge incomplete ({'; '.join(parts)}); inspect JSON reason and groups\n")
         else:
             write_progress("svnwt: merge incomplete; see command output above and JSON output for details\n")
-        if skipped:
-            cmd = [_cli_prefix(getattr(args, "project", None)), "diff", _quote_cli_arg(args.source)]
-            for item in skipped:
-                skipped_path = item["path"] if isinstance(item, dict) else str(item)
-                cmd.append(f"--path={_quote_cli_arg(skipped_path)}")
-            write_progress(
-                f"svnwt: retrieve original patch for skipped path(s) with: {' '.join(cmd)}\n"
-            )
+    elif status == "applied" and forced:
+        write_progress(
+            f"svnwt: merge applied with {len(forced)} forced structural action(s); inspect JSON 'forced' for details\n"
+        )
 
 
 def main(argv=None):
@@ -332,10 +348,11 @@ def main(argv=None):
             getattr(exc, "summary", None) or str(exc)
         )
         if args.command == "merge" or (args.command == "create" and args.from_svn):
+            files = list(getattr(exc, "files", ()))
             if args.command == "create":
-                transfer = Transfer("svn", args.name, False, [])
+                transfer = Transfer("svn", args.name, False, files)
             else:
-                transfer = Transfer(args.source, args.target, args.dry_run, [])
+                transfer = Transfer(args.source, args.target, args.dry_run, files, force=getattr(args, "force", False))
             transfer.fail(exc if interrupted else message)
             payload = transfer.result()
             if args.command == "create":

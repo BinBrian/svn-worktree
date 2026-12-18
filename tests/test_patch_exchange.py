@@ -451,8 +451,8 @@ class PatchExchangeTests(SvnwtTestCase):
                 mock_patch("svnwt.patch.git", wraps=git) as spy_git:
             res_svn = merge(self.project, "a", "svn")
             self.assertEqual(res_svn["status"], "applied")
-            # 2 WC groups (`.` and `libs`) -> exactly 2 final-patch verifications and 0 wasted `diff-index -p` calls!
-            self.assertEqual(spy_ver.call_count, 2)
+            # merge -> svn uses Foreign-Repository svn merge directly (0 synthetic unified patches or diff-index -p calls).
+            self.assertEqual(spy_ver.call_count, 0)
             diff_index_p = [
                 c for c in spy_git.call_args_list
                 if len(c.args) >= 3 and c.args[1] == "diff-index" and "-p" in c.args

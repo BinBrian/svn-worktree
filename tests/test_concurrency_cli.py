@@ -176,7 +176,7 @@ with project.lock():
         (svn_dir / "scratch.log").write_bytes(b"local log\n")
         res_a = merge(self.project, "a", "svn")
         self.assertEqual(res_a["status"], "applied")
-        # Agent B cleanly stacks disjoint changes onto the dirty SVN working copy via svn patch.
+        # Agent B cleanly stacks disjoint changes onto the dirty SVN working copy via Foreign-Repository svn merge.
         res_b = merge(self.project, "b", "svn")
         self.assertEqual(res_b["status"], "applied")
         self.assertEqual((svn_dir / "app.txt").read_bytes(), b"from agent b\n")
@@ -242,10 +242,10 @@ with project.workspace_lock("a"):
         git(wt, "commit", "-m", "three wcs")
         fixed_wc = (self.project.config.svn_path / "fixed").resolve()
         def fail_on_fixed(cwd, *args, **kwargs):
-            if cwd.resolve() == fixed_wc and args and args[0] == "patch" and "--dry-run" not in args:
-                return CommandResult(1, b"", b"svn: injected external patch failure\n")
+            if cwd.resolve() == fixed_wc and args and args[0] == "merge" and "--dry-run" not in args:
+                return CommandResult(1, b"", b"svn: injected external merge failure\n")
             return svn_capture(cwd, *args, **kwargs)
-        with mock_patch("svnwt.svn_patch.svn_capture", side_effect=fail_on_fixed):
+        with mock_patch("svnwt.svn_merge.svn_capture", side_effect=fail_on_fixed):
             res = merge(self.project, "a", "svn")
         self.assertEqual(res["status"], "incomplete")
         by_group = {g["path"]: g["status"] for g in res["groups"]}
