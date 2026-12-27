@@ -1,14 +1,17 @@
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
-import os
 import tempfile
 from unittest.mock import patch
 
+from svnwt.files import git_path
+from svnwt.maintenance import ignore_add
+from svnwt.state import read_state
 from svnwt.cli import main
-from svnwt.patch import extract, merge
+from svnwt.patch import extract
+from svnwt.exchange import merge
 from svnwt.process import CommandResult, git, git_capture, svn, svn_capture
-from svnwt.project import Project
+from svnwt import locks
 
 try:
     from tests.support import SvnwtTestCase, snapshot
@@ -26,6 +29,89 @@ class TransferReliabilityTests(SvnwtTestCase):
             code = main(["-C", str(self.project_root), *args])
         self.assertTrue(out.getvalue(), err.getvalue())
         return code, json.loads(out.getvalue()), err.getvalue()
+
+    def test_interrupt_during_final_progress_preserves_completed_transfers(self):
+        wt = self.initialize()
+        (wt / "app.txt").write_bytes(b"from Git\n")
+
+        def interrupt_on_completion(text):
+            if "done in " in text and text.rstrip().endswith(("Run merge", "Run create")):
+                raise KeyboardInterrupt
+
+        with patch("svnwt.process.write_progress", side_effect=interrupt_on_completion):
+            code, merged, _ = self.run_merge("a", "svn")
+            self.assertEqual((self.svn_path / "app.txt").read_bytes(), b"from Git\n")
+            self.assertEqual(code, 130)
+            code, created, _ = self.run_transfer("create", "b", "--from-svn")
+            state = read_state(self.project)
+            self.assertEqual(git(state.workspace("b"), "show", ":app.txt"), b"from Git\n")
+            self.assertEqual(code, 130)
+
+        for result in (merged, created):
+            self.assertEqual(result["status"], "incomplete")
+            self.assertTrue(result["interrupted"])
+            self.assertEqual(result["files"], ["app.txt"])
+            self.assertEqual(result["groups"][0]["status"], "applied")
+        self.assertEqual(created["baseline"], state.baseline)
+        self.assertEqual(created["workspace"], "b")
+        self.assertTrue(created["from_svn"])
+
+    def test_both_imports_retain_selected_files_on_preflight_rejection(self):
+        wt = self.initialize()
+        (self.seed / "app.txt").write_bytes(b"upstream\n")
+        svn(self.seed, "commit", "app.txt", "-m", "advance source only")
+        svn(self.svn_path, "update", "app.txt")
+        for path in ("app.txt", "remove.txt", "libs/lib.txt"):
+            (self.svn_path / path).write_bytes(b"local\n")
+        state = self.project.state_file.read_bytes()
+        refs = git(wt, "show-ref")
+        before = snapshot(wt)
+        for cmd in (("merge", "svn", "a"), ("create", "b", "--from-svn")):
+            with self.subTest(cmd=cmd):
+                code, result, _ = self.run_transfer(*cmd, "--path", "remove.txt", "--path", "app.txt")
+                self.assertEqual(code, 1)
+                self.assertEqual(result["status"], "rejected")
+                self.assertIn("BASE differs", result["reason"])
+                self.assertEqual(result["files"], ["app.txt", "remove.txt"])
+                self.assertEqual(result["groups"], [])
+                self.assertNotIn("baseline", result)
+                self.assertFalse((wt.parent / "b").exists())
+                self.assertEqual(self.project.state_file.read_bytes(), state)
+                self.assertEqual(git(wt, "show-ref"), refs)
+                self.assertEqual(snapshot(wt), before)
+        code, result, _ = self.run_transfer("merge", "svn", "missing")
+        self.assertEqual((code, result["files"]), (1, []))
+
+    def test_lock_close_failure_preserves_preflight_and_completed_evidence(self):
+        wt = self.initialize()
+        (self.svn_path / "app.txt").write_bytes(b"local edit\n")
+        original_open, original_close = locks.os.open, locks.os.close
+        watched = set()
+
+        def remember(path, *args, **kwargs):
+            fd = original_open(path, *args, **kwargs)
+            if str(path).endswith("wt-a.lock"):
+                watched.add(fd)
+            return fd
+
+        def close(fd):
+            original_close(fd)
+            if fd in watched:
+                watched.remove(fd)
+                raise OSError("failed to close worktree lock")
+
+        with patch("svnwt.locks.os.open", remember), patch("svnwt.locks.os.close", close):
+            with patch("svnwt.git_apply.verify_svn_source", side_effect=OSError("cannot read BASE")):
+                code, result, _ = self.run_merge("svn", "a")
+            self.assertEqual((code, result["status"]), (1, "rejected"))
+            self.assertEqual(result["files"], ["app.txt"])
+            self.assertIn("cannot read BASE", result["reason"])
+            self.assertIn("failed to close worktree lock", result["reason"])
+            code, result, _ = self.run_merge("svn", "a")
+        self.assertEqual((code, result["status"]), (1, "incomplete"))
+        self.assertEqual(result["groups"][0]["status"], "applied")
+        self.assertIn("failed to close worktree lock", result["reason"])
+        self.assertEqual(git(wt, "show", ":app.txt"), b"local edit\n")
 
     def test_target_rename_cannot_redirect_selected_edit(self):
         wt = self.initialize()
@@ -45,7 +131,7 @@ class TransferReliabilityTests(SvnwtTestCase):
         wt = self.initialize()
         git(wt, "mv", "libs", "moved")
         git(wt, "commit", "-m", "move directory")
-        self.project.ignore_add(["moved/added.txt"])
+        ignore_add(self.project, ["moved/added.txt"])
         local = wt / "moved/added.txt"
         local.write_bytes(b"local ignored\n")
         original = snapshot(wt)
@@ -61,6 +147,17 @@ class TransferReliabilityTests(SvnwtTestCase):
                 self.assertEqual(git(wt, "diff", "--cached", "--name-only"), b"libs/added.txt\n")
                 git(wt, "reset", "--merge")
                 self.assertEqual(snapshot(wt), original)
+
+    def test_successful_native_noop_is_accepted_even_for_different_content(self):
+        wt = self.initialize()
+        before = snapshot(wt)
+        (self.svn_path / "app.txt").write_bytes(b"different SVN edit\n")
+        with patch("svnwt.git_apply.git_capture", return_value=CommandResult(0, b"", b"")):
+            code, result, _ = self.run_merge("svn", "a")
+        self.assertEqual((code, result["status"]), (0, "applied"))
+        self.assertEqual(result["files"], ["app.txt"])
+        self.assertFalse(git(wt, "diff", "--cached", "--name-only"))
+        self.assertEqual(snapshot(wt), before)
 
     def test_unexpected_staged_path_prevents_success(self):
         wt = self.initialize()
@@ -100,20 +197,20 @@ class TransferReliabilityTests(SvnwtTestCase):
         self.initialize()
         (self.svn_path / "app.txt").write_bytes(b"svn edit\n")
         for name, exc, expected in (("failed", OSError("query failed"), 1), ("stopped", KeyboardInterrupt(), 130)):
-            with self.subTest(name=name), patch("svnwt.git_apply._git_unmerged_paths", side_effect=exc):
+            with self.subTest(name=name), patch("svnwt.git_apply.unmerged_paths", side_effect=exc):
                 code, result, _ = self.run_transfer("create", name, "--from-svn")
                 self.assertEqual((code, result["status"]), (expected, "incomplete"))
                 self.assertEqual(result.get("interrupted", False), expected == 130)
                 self.assertEqual(result["workspace"], name)
-                self.assertEqual(result["baseline"], self.project.state()["baseline"])
+                self.assertEqual(result["baseline"], read_state(self.project).baseline)
                 self.assertEqual(result["files"], ["app.txt"])
                 self.assertEqual(result["groups"][0]["status"], "incomplete")
-                self.assertEqual(git(self.project.workspace(name), "show", ":app.txt"), b"svn edit\n")
+                self.assertEqual(git(read_state(self.project).workspace(name), "show", ":app.txt"), b"svn edit\n")
 
     def test_create_from_svn_unlock_failure_preserves_applied_group(self):
         self.initialize()
         (self.svn_path / "app.txt").write_bytes(b"svn edit\n")
-        original_lock = Project.workspace_lock
+        original_lock = locks.workspace_lock
 
         @contextmanager
         def fail_on_release(project, name):
@@ -121,12 +218,12 @@ class TransferReliabilityTests(SvnwtTestCase):
                 yield
             raise OSError("unlock failed")
 
-        with patch.object(Project, "workspace_lock", fail_on_release):
+        with patch("svnwt.exchange.workspace_lock", fail_on_release):
             code, result, _ = self.run_transfer("create", "created", "--from-svn")
         self.assertEqual((code, result["status"]), (1, "incomplete"))
         self.assertEqual(result["groups"][0]["status"], "applied")
         self.assertIn("unlock failed", result["reason"])
-        self.assertEqual(git(self.project.workspace("created"), "show", ":app.txt"), b"svn edit\n")
+        self.assertEqual(git(read_state(self.project).workspace("created"), "show", ":app.txt"), b"svn edit\n")
 
     def test_reverse_identity_check_is_scoped_and_blocks_mismatched_external(self):
         wt = self.initialize()
@@ -191,9 +288,9 @@ class TransferReliabilityTests(SvnwtTestCase):
             (wt / folder).mkdir()
             (wt / folder / "Login.py").write_bytes(b"login\n")
         git(wt, "add", "Src", "SrcExtra")
-        with patch("svnwt.patch.is_case_insensitive", return_value=False):
+        with patch("svnwt.delta.is_case_insensitive", return_value=False):
             self.assertEqual(extract(self.project, "a", paths=["src"]), b"")
-        with patch("svnwt.patch.is_case_insensitive", return_value=True):
+        with patch("svnwt.delta.is_case_insensitive", return_value=True):
             raw = extract(self.project, "a", paths=["src"])
             self.assertIn(b"Src/Login.py", raw)
             self.assertNotIn(b"SrcExtra", raw)
@@ -393,7 +490,7 @@ class TransferReliabilityTests(SvnwtTestCase):
     def test_native_index_lock_reports_incomplete_without_modifying_worktree(self):
         wt = self.initialize()
         (self.svn_path / "app.txt").write_bytes(b"from svn\n")
-        index = self.project._git_path(wt, "index")
+        index = git_path(wt, "index")
         original = index.read_bytes()
         lock = index.with_name("index.lock")
         with lock.open("xb"):

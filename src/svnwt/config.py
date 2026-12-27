@@ -1,12 +1,21 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import stat
 
 from .process import Error
 
 _MOUNT_POINT_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-STATE_SCHEMA = 4
+_WORKTREE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def valid_worktree_name(name):
+    return name not in {"svn", "main"} and _WORKTREE_NAME.fullmatch(name) is not None
+
+
+def creation_branch(name: str) -> str:
+    return f"svnwt/{name}"
 
 
 def is_relative_to(path, other):
@@ -30,14 +39,14 @@ def is_link(path):
     return False
 
 
-def _resolve_abs(path):
+def resolve_abs(path):
     resolved = Path(path).resolve()
     if not resolved.is_absolute():
         return Path(os.path.abspath(str(resolved)))
     return resolved
 
 
-def _reject_json_constant(token):
+def reject_json_constant(token):
     raise ValueError(f"Invalid JSON constant: {token}")
 
 
@@ -66,9 +75,9 @@ def contained(root, relative):
         for part in path.parts
     ):
         raise Error(f"Unsafe project path: {relative}")
-    resolved_root = _resolve_abs(root)
+    resolved_root = resolve_abs(root)
     candidate = root / path
-    resolved = _resolve_abs(candidate)
+    resolved = resolve_abs(candidate)
     if not is_relative_to(resolved, resolved_root) or resolved == resolved_root:
         raise Error(f"Path escapes project: {relative}")
     if any(part.casefold() in {".git", ".svn", ".svnwt"} for part in resolved.relative_to(resolved_root).parts):
@@ -84,13 +93,13 @@ def contained(root, relative):
 def project_path(root, raw_path):
     if not isinstance(raw_path, str) or not raw_path:
         raise Error("Project path must be a nonempty string")
-    root = _resolve_abs(root)
+    root = resolve_abs(root)
     path = Path(raw_path)
     if path.is_absolute():
         if ".." in path.parts:
             raise Error(f"Unsafe project path: {raw_path}")
         parts, cur = [], path
-        while _resolve_abs(cur) != root or (is_link(cur) and is_relative_to(_resolve_abs(cur.parent), root)):
+        while resolve_abs(cur) != root or (is_link(cur) and is_relative_to(resolve_abs(cur.parent), root)):
             if is_link(cur):
                 raise Error(f"Links are unsupported: {cur}")
             if cur.parent == cur:
@@ -117,10 +126,10 @@ def _same_or_ancestor(path, other, root):
 
 
 def workspace_paths(root, svn_path, worktrees="worktrees"):
-    root = _resolve_abs(root)
+    root = resolve_abs(root)
     svn_dir = project_path(root, svn_path)
     wt_dir = project_path(root, worktrees)
-    res_svn, res_wt = _resolve_abs(svn_dir), _resolve_abs(wt_dir)
+    res_svn, res_wt = resolve_abs(svn_dir), resolve_abs(wt_dir)
     if (
         is_relative_to(res_svn, res_wt)
         or is_relative_to(res_wt, res_svn)
@@ -136,7 +145,7 @@ def workspace_paths(root, svn_path, worktrees="worktrees"):
     return svn_dir, wt_dir
 
 
-@dataclass
+@dataclass(frozen=True)
 class Config:
     root: Path
     url: str
@@ -152,9 +161,15 @@ class Config:
     def worktrees_rel(self):
         return self.worktrees.relative_to(self.root).as_posix()
 
+    def worktree_rel(self, name: str) -> str:
+        return f"{self.worktrees_rel}/{name}"
+
+    def worktree_path(self, name: str) -> Path:
+        return contained(self.root, self.worktree_rel(name))
+
     @classmethod
     def discover_root(cls, start=None):
-        origin = _resolve_abs(Path.cwd() if start is None else start)
+        origin = resolve_abs(Path.cwd() if start is None else start)
         if origin.is_file():
             origin = origin.parent
         for directory in (origin, *origin.parents):
@@ -166,7 +181,7 @@ class Config:
 
     @classmethod
     def build(cls, root, url, repository_uuid, svn_path, worktrees="worktrees"):
-        root = _resolve_abs(root)
+        root = resolve_abs(root)
         if not isinstance(url, str) or "://" not in url or any(ch.isspace() for ch in url):
             raise Error("Invalid SVN URL")
         if not isinstance(repository_uuid, str) or not repository_uuid.strip():
@@ -174,15 +189,18 @@ class Config:
         svn_dir, wt_dir = workspace_paths(root, svn_path, worktrees)
         return cls(root, url.rstrip("/"), repository_uuid.strip(), svn_dir, wt_dir)
 
-    @classmethod
-    def from_state(cls, root, state):
-        try:
-            svn_cfg = state["svn"]
-            raw_path, raw_wt = svn_cfg["path"], state["worktrees_dir"]
-            if not isinstance(raw_path, str) or Path(raw_path).is_absolute():
-                raise ValueError("svn.path must be a project-relative path")
-            if not isinstance(raw_wt, str) or Path(raw_wt).is_absolute():
-                raise ValueError("worktrees_dir must be a project-relative path")
-            return cls.build(root, svn_cfg["url"], svn_cfg["repository_uuid"], raw_path, raw_wt)
-        except (KeyError, TypeError, ValueError) as exc:
-            raise Error(f"Invalid project state: {exc}") from exc
+
+class Project:
+    """Validated project path layout derived from Config; holds no mutable state."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.meta = meta_dir(config.root)
+        self.repo = self.meta / "repo"
+        if is_link(self.repo):
+            raise Error("Internal repository must not be a link")
+        self.locks_dir = self.meta / "locks"
+
+    @property
+    def state_file(self) -> Path:
+        return state_path(self.meta)

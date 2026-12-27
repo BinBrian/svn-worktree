@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -7,9 +7,15 @@ import sys
 import unittest
 from unittest.mock import patch as mock_patch
 
-from svnwt.patch import extract, merge
+from svnwt.cli import main
+from svnwt.worktree import create, effective_base, remove
+from svnwt.locks import workspace_lock
+from svnwt.maintenance import initialize
+from svnwt.state import read_state, read_state_file
+from svnwt.patch import extract
+from svnwt.exchange import merge
 from svnwt.process import CommandResult, Error, git, run, svn, svn_capture
-from svnwt.project import atomic_write_bytes
+from svnwt.files import atomic_write_bytes
 
 try:
     from tests.support import SvnwtTestCase
@@ -18,6 +24,96 @@ except ImportError:
 
 
 class ConcurrencyAndCliTests(SvnwtTestCase):
+    def test_readonly_commands_read_state_file_once(self):
+        wt = self.initialize()
+        (wt / "app.txt").write_bytes(b"single-read edit\n")
+        for argv, expected_reads in (
+            (["status"], 1),
+            (["ignore", "list"], 1),
+            (["diff", "a"], 1),
+            (["merge", "a", "svn", "--dry-run"], 1),
+            (["merge", "a", "svn"], 2),
+        ):
+            with self.subTest(argv=argv):
+                calls = []
+
+                def count_read(*args, **kwargs):
+                    calls.append(1)
+                    return read_state_file(*args, **kwargs)
+
+                out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+                err = io.StringIO()
+                with mock_patch("svnwt.state.read_state_file", side_effect=count_read), \
+                        redirect_stdout(out), redirect_stderr(err):
+                    code = main(["-C", str(self.project_root), *argv])
+                self.assertEqual(code, 0, err.getvalue())
+                self.assertEqual(len(calls), expected_reads)
+
+    def test_diff_handles_removal_between_lookup_and_comparison(self):
+        wt = self.initialize()
+        state_file = self.project.state_file
+        after_remove = {}
+
+        def remove_before_base(project, name, *args, **kwargs):
+            remove(project, name)
+            after_remove["state"] = state_file.read_bytes()
+            return effective_base(project, name, *args, **kwargs)
+
+        with mock_patch("svnwt.patch.effective_base", side_effect=remove_before_base) as compare:
+            for _ in range(2):
+                out, err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8"), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = main(["-C", str(self.project_root), "diff", "a"])
+                self.assertEqual(code, 1)
+                self.assertFalse(out.buffer.getvalue())
+                self.assertIn("workspace", err.getvalue().lower())
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertFalse(wt.exists())
+                self.assertEqual(state_file.read_bytes(), after_remove["state"])
+            compare.assert_called_once()
+
+    def test_merge_loads_registration_only_after_both_locks(self):
+        wt = self.initialize()
+        held = []
+        reads = []
+
+        @contextmanager
+        def wait_for_lock(project, name):
+            if name == "a":
+                remove(project, name)
+            with workspace_lock(project, name):
+                held.append(name)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        def observe_read(project):
+            reads.append(tuple(held))
+            return read_state(project)
+
+        with mock_patch("svnwt.exchange.workspace_lock", wait_for_lock), \
+                mock_patch("svnwt.exchange.read_state", observe_read):
+            with self.assertRaisesRegex(Error, "Unknown workspace"):
+                merge(self.project, "svn", "a")
+        self.assertEqual(reads, [("a", "svn")])
+        self.assertFalse(wt.exists())
+        self.assertFalse(held)
+
+    def test_sync_then_failed_creation_preserves_new_snapshot(self):
+        self.initialize()
+        old = read_state(self.project)
+        git(self.project.repo, "branch", "svnwt/b")
+        (self.seed / "app.txt").write_bytes(b"fresh snapshot\n")
+        svn(self.seed, "commit", "app.txt", "-m", "advance")
+        with self.assertRaises(Error):
+            create(self.project, "b", sync=True)
+        current = read_state(self.project)
+        self.assertNotEqual(current.baseline, old.baseline)
+        self.assertEqual(current.baseline, git(self.project.repo, "rev-parse", "HEAD").decode().strip())
+        self.assertEqual(current.worktrees, old.worktrees)
+        self.assertFalse((self.project.config.worktrees / "b").exists())
+
     def test_cli_end_to_end_and_uninitialized_does_not_create_meta(self):
         # Running status or invalid init before checkout must fail without leaving .svnwt/ behind.
         with self.assertRaises(Error):
@@ -47,7 +143,7 @@ class ConcurrencyAndCliTests(SvnwtTestCase):
         status = json.loads(run([sys.executable, "-m", "svnwt", "-C", self.project_root, "status"]))
         self.assertEqual(status["baseline"], init_out["baseline"])
         self.assertIn("feat", status["worktrees"])
-        wt = self.project.workspace("feat")
+        wt = read_state(self.project).workspace("feat")
         (wt / "app.txt").write_bytes(b"cli edit\n")
         diff_out = run([sys.executable, "-m", "svnwt", "-C", self.project_root, "diff", "feat"])
         self.assertIn(b"+cli edit", diff_out)
@@ -76,9 +172,10 @@ class ConcurrencyAndCliTests(SvnwtTestCase):
         (wt / "app.txt").write_bytes(b"parallel edit\n")
         holder_script = """
 import sys, time
-from svnwt.project import Project
-project = Project.open(sys.argv[1])
-with project.lock():
+from svnwt.state import open_project
+from svnwt.locks import project_lock
+project, _ = open_project(sys.argv[1])
+with project_lock(project):
     print("LOCKED", flush=True)
     time.sleep(30)
 """
@@ -143,7 +240,7 @@ with project.lock():
 
     def test_concurrent_cli_creates_serialize_cleanly_without_lost_updates(self):
         self.checkout_svn()
-        self.project.initialize()
+        initialize(self.project)
         names = ("agent-1", "agent-2", "agent-3")
         procs = [
             subprocess.Popen(
@@ -156,13 +253,13 @@ with project.lock():
             out, err = proc.communicate(timeout=30)
             self.assertEqual(proc.returncode, 0, f"Concurrent create failed: {err}")
             self.assertIn("workspace", out)
-        state = self.project.state()
-        self.assertEqual(set(state["worktrees"]), set(names))
+        state = read_state(self.project)
+        self.assertEqual(set(state.worktrees), set(names))
 
     def test_svn_merge_allows_stacking_disjoint_uncommitted_changes(self):
         wt_a = self.initialize()
-        self.project.create("b")
-        wt_b = self.project.workspace("b")
+        create(self.project, "b")
+        wt_b = read_state(self.project).workspace("b")
         # Agent A adds two files in a new subdir and deletes remove.txt.
         (wt_a / "batch").mkdir()
         (wt_a / "batch" / "one.txt").write_bytes(b"one\n")
@@ -185,15 +282,16 @@ with project.lock():
 
     def test_chained_concurrent_merge_serializes_shared_workspace_and_allows_disjoint(self):
         wt_a = self.initialize()
-        self.project.create("b")
-        wt_b = self.project.workspace("b")
+        create(self.project, "b")
+        wt_b = read_state(self.project).workspace("b")
         (wt_a / "app.txt").write_bytes(b"from a\n")
         (wt_b / "remove.txt").write_bytes(b"from b\n")
         holder_script = """
 import sys, time
-from svnwt.project import Project
-project = Project.open(sys.argv[1])
-with project.workspace_lock("a"):
+from svnwt.state import open_project
+from svnwt.locks import workspace_lock
+project, _ = open_project(sys.argv[1])
+with workspace_lock(project, "a"):
     print("LOCKED", flush=True)
     time.sleep(30)
 """

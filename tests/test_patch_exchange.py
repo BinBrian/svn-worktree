@@ -3,10 +3,13 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch as mock_patch
 
-from svnwt.patch import FileDelta, _validate_delta_paths, _verify_generated_patch, extract, merge
+from svnwt.worktree import create
+from svnwt.state import read_state
+from svnwt.delta import FileDelta
+from svnwt.exchange import _validate_delta_paths, create_from_svn, merge
+from svnwt.patch import _verify_generated_patch, extract
 from svnwt.process import Error, git, svn
-from svnwt.project import Project
-from svnwt import svn as svn_api
+from svnwt import process, svn as svn_api
 
 try:
     from tests.support import SvnwtTestCase, snapshot
@@ -75,8 +78,8 @@ class PatchExchangeTests(SvnwtTestCase):
         self.assertEqual(extract(self.project, "a", base=head), b"")
 
         # Dirty target worktree is rejected upfront and left untouched when merging from svn.
-        self.project.create("b")
-        target = self.project.workspace("b")
+        create(self.project, "b")
+        target = read_state(self.project).workspace("b")
         (svn_dir / "app.txt").write_bytes(b"from svn\n")
         (target / "app.txt").write_bytes(b"existing target work\n")
         before = snapshot(target)
@@ -106,8 +109,8 @@ class PatchExchangeTests(SvnwtTestCase):
         svn(self.seed, "commit", "-m", "line endings")
         wt = self.initialize()
         svn_dir = self.project.config.svn_path
-        self.project.create("b")
-        target = self.project.workspace("b")
+        create(self.project, "b")
+        target = read_state(self.project).workspace("b")
         self.assertEqual((wt / "crlf.txt").read_bytes(), b"a\r\nb\r\n")
         (wt / "empty.txt").write_bytes(b"")
         (wt / "中文.txt").write_bytes(b"unicode path\n")
@@ -150,7 +153,7 @@ class PatchExchangeTests(SvnwtTestCase):
                 raise AssertionError("Merge reads an unrelated target file")
             return original(path)
         with mock_patch.object(Path, "read_bytes", read), \
-                mock_patch.object(Project, "doctor", side_effect=AssertionError("Merge must not run full doctor")):
+                mock_patch("svnwt.maintenance.doctor", side_effect=AssertionError("Merge must not run full doctor")):
             res = merge(self.project, "svn", "a")
         self.assertEqual(res["status"], "applied")
         self.assertEqual((wt / "app.txt").read_bytes(), b"selected change\n")
@@ -219,13 +222,13 @@ class PatchExchangeTests(SvnwtTestCase):
     def test_merge_refuses_case_variant_ignored_and_type_replacement_on_case_insensitive_target(self):
         self.initialize()
         svn_dir = self.project.config.svn_path
-        self.project.create("b")
-        wt_b = self.project.workspace("b")
+        create(self.project, "b")
+        wt_b = read_state(self.project).workspace("b")
         original = (svn_dir / "app.txt").read_bytes()
         svn(svn_dir, "delete", "app.txt")
 
         # Case-variant file/directory type replacement and case-colliding paths in one patch on case-insensitive target.
-        with mock_patch("svnwt.patch.is_case_insensitive", return_value=True):
+        with mock_patch("svnwt.exchange.is_case_insensitive", return_value=True):
             with self.assertRaisesRegex(Error, "File/directory type replacement"):
                 _validate_delta_paths(wt_b, ["App.txt", "app.txt/child.txt"], is_svn=False)
             with self.assertRaisesRegex(Error, "Case-colliding paths"):
@@ -315,8 +318,8 @@ class PatchExchangeTests(SvnwtTestCase):
         svn(self.seed, "commit", "-m", "seed gitattributes edge cases")
 
         wt_a = self.initialize()
-        self.project.create("b")
-        wt_b = self.project.workspace("b")
+        create(self.project, "b")
+        wt_b = read_state(self.project).workspace("b")
         svn_dir = self.project.config.svn_path
 
         # Simulate hostile custom diff driver configuration in repo config.
@@ -408,8 +411,8 @@ class PatchExchangeTests(SvnwtTestCase):
     def test_embedded_cr_headers_do_not_fool_patch_verifier_and_verify_runs_once(self):
         wt = self.initialize()
         svn_dir = self.project.config.svn_path
-        self.project.create("b")
-        wt_b = self.project.workspace("b")
+        create(self.project, "b")
+        wt_b = read_state(self.project).workspace("b")
 
         # Embedded `\rdiff --git ...` and `\rGIT binary patch` inside text content
         # must NOT split fake headers in _validate_raw_patch / _verify_generated_patch.
@@ -443,25 +446,28 @@ class PatchExchangeTests(SvnwtTestCase):
         git(wt, "add", "-A")
         git(wt, "commit", "-m", "clean lf edits")
 
-        with mock_patch("svnwt.patch._verify_generated_patch", wraps=_verify_generated_patch) as spy_ver:
+        def patch_commands(spy):
+            return [c for c in spy.call_args_list if "diff-index" in c.args[0] and "-p" in c.args[0]]
+
+        with mock_patch("svnwt.patch._verify_generated_patch", wraps=_verify_generated_patch) as spy_ver, \
+                mock_patch("svnwt.process._git_command", wraps=process._git_command) as spy_git:
             extract(self.project, "a")
+            self.assertEqual(len(patch_commands(spy_git)), 1)
             self.assertEqual(spy_ver.call_count, 1)
 
         with mock_patch("svnwt.patch._verify_generated_patch", wraps=_verify_generated_patch) as spy_ver, \
-                mock_patch("svnwt.patch.git", wraps=git) as spy_git:
+                mock_patch("svnwt.process._git_command", wraps=process._git_command) as spy_git:
             res_svn = merge(self.project, "a", "svn")
             self.assertEqual(res_svn["status"], "applied")
             # merge -> svn uses Foreign-Repository svn merge directly (0 synthetic unified patches or diff-index -p calls).
             self.assertEqual(spy_ver.call_count, 0)
-            diff_index_p = [
-                c for c in spy_git.call_args_list
-                if len(c.args) >= 3 and c.args[1] == "diff-index" and "-p" in c.args
-            ]
-            self.assertEqual(diff_index_p, [])
+            self.assertFalse(patch_commands(spy_git))
 
-        with mock_patch("svnwt.patch._verify_generated_patch", wraps=_verify_generated_patch) as spy_ver:
+            created = create_from_svn(self.project, "imported")
+            self.assertEqual(created["status"], "applied")
             res_back = merge(self.project, "svn", "b")
             self.assertEqual(res_back["status"], "applied")
+            self.assertFalse(patch_commands(spy_git))
             # svn -> worktree uses native Git commit-tree + cherry-pick directly, skipping synthetic unified patches.
             self.assertEqual(spy_ver.call_count, 0)
 

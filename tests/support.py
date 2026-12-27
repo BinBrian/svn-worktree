@@ -3,9 +3,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from svnwt.config import Config
+from svnwt.worktree import create
+from svnwt.maintenance import initialize
+from svnwt.state import read_state
+from svnwt.config import Config, Project
 from svnwt.process import run, svn
-from svnwt.project import Project
 from svnwt import svn as svn_api
 
 
@@ -26,6 +28,15 @@ class SvnwtTestCase(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="svnwt-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        # Isolate developer commits from personal hooks, signing and identity settings.
+        from unittest.mock import patch
+        home = patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root),
+                                      "XDG_CONFIG_HOME": str(self.root / "config")})
+        home.start()
+        self.addCleanup(home.stop)
+        (self.root / ".gitconfig").write_text(
+            "[user]\n    name = Test Operator\n    email = operator@example.test\n", encoding="utf-8",
+        )
         os.environ["SVNWT_SVN_CONFIG_DIR"] = "NUL" if os.name == "nt" else str(self.root / "svn-config")
         repository = self.root / "repository"
         external = self.root / "external"
@@ -67,6 +78,6 @@ class SvnwtTestCase(unittest.TestCase):
 
     def initialize(self):
         self.checkout_svn()
-        self.project.initialize()
-        self.project.create("a")
-        return self.project.workspace("a")
+        initialize(self.project)
+        create(self.project, "a")
+        return read_state(self.project).workspace("a")

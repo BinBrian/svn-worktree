@@ -1,216 +1,80 @@
-"""Extract and verify deltas, then dispatch them to the native target."""
-
+"""Export and verify a unified patch for the diff command."""
 from pathlib import Path
+import shutil
 import tempfile
-from typing import Dict, List, Optional, Set
+from typing import List, Optional, Set
 
-from . import git_apply, svn as svn_api, svn_merge
-from .config import contained
-from .files import PathSelection, changes, clear_code, init_git, is_case_insensitive, text_change, write_tree
-from .process import Error, blobs, chunk_args, git
-from .transfer import ExtractedDelta, FileDelta, Transfer
-
-
-def read_files(root, paths):
-    files = {}
-    for relative in paths:
-        path = contained(root, relative)
-        for parent in path.parents:
-            if parent == root:
-                break
-            if parent.exists() and not parent.is_dir():
-                raise Error(f"Parent path is not a directory: {relative}")
-        if path.is_file():
-            files[relative] = path.read_bytes()
-        elif path.exists():
-            raise Error(f"Expected a file path: {relative}")
-    return files
+from .config import Project, contained
+from .delta import FileDelta, git_delta, svn_delta
+from .files import init_git
+from .process import Error, git
+from .state import ProjectState, read_state
+from .worktree import effective_base, git_source
 
 
-def _find_hidden_index_flags(root: Path, selectors: List[str]) -> List[str]:
-    flagged = set()
-    chunks = list(chunk_args(selectors)) if selectors else [[]]
-    for chunk in chunks:
-        raw = git(root, "ls-files", "-v", "-z", "--", *chunk, no_optional_locks=True) if chunk else git(
-            root, "ls-files", "-v", "-z", no_optional_locks=True
-        )
-        for record in raw.split(b"\0"):
-            if not record or len(record) < 3:
-                continue
-            tag = chr(record[0])
-            rel = record[2:].decode("utf-8", "replace")
-            if tag != "H":
-                flagged.add(rel)
-    return sorted(flagged)
+def _write_tree(stage: Path, files) -> None:
+    for relative, content in files.items():
+        path = contained(stage, relative)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
 
 
-def extract_deltas(
-    project, name, paths=(), base=None, *, include_patch: bool = True, require_aligned_baseline: bool = False
-) -> ExtractedDelta:
-    paths = PathSelection(paths).paths
-    root = project.workspace(name)
-    for path in paths:
-        contained(root, path)
-    if name == "svn":
-        if base:
-            raise Error("--base only applies to Git worktrees")
-        owners = {}
-        before, after = svn_api.local_changes(root, paths, owners=owners)
-        delta_map = changes(before, after)
-        deltas = [FileDelta(path=rel, before=old, after=new) for rel, (old, new) in delta_map.items()]
-        return ExtractedDelta(source="svn", deltas=deltas, owners=owners)
-    project._assert_registered_worktree(name, root)
-    project.assert_no_git_operation(root)
-    if require_aligned_baseline:
-        if base:
-            raise Error("--base is only supported by 'svnwt diff'")
-        reference = project.assert_aligned_baseline(name)
-    elif base:
-        reference = git(
-            root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}", no_optional_locks=True
-        ).decode().strip()
-    else:
-        try:
-            reference = project.effective_base(name)
-        except Error as exc:
-            raise Error(f"{exc}; use 'svnwt diff {name} --base <commit>' to choose a comparison point") from exc
-    # The same literal scope must reach index guards and both diff-index calls.
-    prefix = ":(icase,literal)" if paths and is_case_insensitive(root) else ":(literal)"
-    selectors = [prefix + path for path in paths]
-    unmerged_raw = git(root, "ls-files", "-u", "-z", "--", *selectors, no_optional_locks=True)
-    if any(rec for rec in unmerged_raw.split(b"\0") if rec):
-        raise Error("Unmerged Git paths are unsupported")
-    # Check hidden index flags BEFORE diff-index so assume-unchanged edits cannot silently vanish.
-    hidden_flagged = _find_hidden_index_flags(root, selectors)
-    if hidden_flagged:
-        sample = ", ".join(hidden_flagged[:5])
-        raise Error(
-            f"Source paths with assume-unchanged or skip-worktree index flags are unsupported ({sample}); "
-            f"clear index flags on affected source files before extracting"
-        )
-    raw = git(
-        root, "diff-index", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--no-renames",
-        reference, "--", *selectors, no_optional_locks=True,
-    ).split(b"\0")
-    records = []
-    for index in range(0, len(raw) - 1, 2):
-        fields = raw[index][1:].split()
-        if len(fields) != 5 or fields[4] == b"U":
-            raise Error("Unmerged Git paths are unsupported")
-        old_mode, new_mode, old_oid, new_oid, _ = fields
-        allowed_modes = {b"000000", b"100644", b"100755"}
-        if old_mode not in allowed_modes or new_mode not in allowed_modes or (
-            old_mode != b"000000" and new_mode != b"000000" and old_mode != new_mode
-        ) or (old_mode == b"000000" and new_mode not in {b"000000", b"100644"}):
-            raise Error("Git mode changes are unsupported")
-        relative = raw[index + 1].decode("utf-8")
-        contained(root, relative)
-        records.append((relative, old_mode, new_mode, old_oid.decode()))
-    contents = blobs(root, [old for _, mode, _, old in records if mode != b"000000"])
-    working = read_files(root, [path for path, _, mode, _ in records if mode != b"000000"])
-    deltas: List[FileDelta] = []
-    for relative, old_mode, new_mode, old_oid in records:
-        old = contents[old_oid] if old_mode != b"000000" else None
-        if new_mode != b"000000":
-            if relative not in working:
-                raise Error(f"Source file is missing from working tree: {relative}")
-            new = working[relative]
-        else:
-            new = None
-        if old != new:
-            text_change(old, new)
-            deltas.append(FileDelta(path=relative, before=old, after=new))
-    raw_patch: Optional[bytes] = None
-    if include_patch:
-        raw_patch = b""
-        if deltas:
-            raw_patch = git(
-                root, "diff-index", "-p", "--text", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
-                "--src-prefix=a/", "--dst-prefix=b/", reference, "--", *selectors, no_optional_locks=True,
-            )
-            _verify_generated_patch(raw_patch, deltas)
-    manifest_commit = reference if require_aligned_baseline else None
-    return ExtractedDelta(
-        source=name,
-        deltas=deltas,
-        manifest_commit=manifest_commit,
-        raw_patch=raw_patch,
-    )
-
-
-def make_patch_from_deltas(project, deltas: List[FileDelta]) -> bytes:
-    if not deltas:
-        return b""
+def _svn_patch(meta_dir: Path, deltas: List[FileDelta]) -> bytes:
     before = {d.path: d.before for d in deltas if d.before is not None}
     after = {d.path: d.after for d in deltas if d.after is not None}
-    with tempfile.TemporaryDirectory(dir=project.meta, prefix="diff-") as temp:
+    with tempfile.TemporaryDirectory(dir=meta_dir, prefix="diff-") as temp:
         stage = Path(temp)
         init_git(stage)
-        write_tree(stage, before)
+        _write_tree(stage, before)
         git(stage, "add", "--all", "--force", "--", ".")
         git(stage, "commit", "--allow-empty", "-m", "before")
-        clear_code(stage)
-        write_tree(stage, after)
+        for path in stage.iterdir():
+            if path.name == ".git":
+                continue
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        _write_tree(stage, after)
         git(stage, "add", "--all", "--force", "--", ".")
         patch_bytes = git(
             stage, "diff", "--cached", "--text", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
             "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--",
         )
-    _verify_generated_patch(patch_bytes, deltas)
     return patch_bytes
 
 
-def format_patch(project, extracted: ExtractedDelta) -> bytes:
-    if not extracted.deltas:
-        return b""
-    if extracted.raw_patch is not None:
-        return extracted.raw_patch
-    return make_patch_from_deltas(project, extracted.deltas)
-
-
-def extract(project, name, paths=(), base=None) -> bytes:
-    extracted = extract_deltas(project, name, paths=paths, base=base)
-    return format_patch(project, extracted)
-
-
-def _check_target(project, name, root):
+def extract(project: Project, name: str, paths=(), base=None, *, state: Optional[ProjectState] = None) -> bytes:
     if name == "svn":
-        project.check_svn_identity(root)
-        return project.state()["baseline"]
-    project._assert_registered_worktree(name, root)
-    project.assert_clean_worktree(name, root)
-    return project.assert_aligned_baseline(name)
-
-
-def _validate_delta_paths(root, paths, *, is_svn, case_root=None):
-    ignore_case = is_case_insensitive(case_root or root, is_svn=is_svn)
-    norm = str.casefold if ignore_case else (lambda value: value)
-    norm_to_path: Dict[str, str] = {}
-    norm_to_dir: Dict[str, str] = {}
-    for relative in paths:
-        contained(root, relative)
-        key = norm(relative)
-        if key in norm_to_path:
-            raise Error(
-                f"Case-colliding paths in one patch are unsupported on this target: {norm_to_path[key]}, {relative}"
-            )
-        norm_to_path[key] = relative
-        parent = relative
-        while "/" in parent:
-            parent = parent.rsplit("/", 1)[0]
-            pkey = norm(parent)
-            prev_dir = norm_to_dir.get(pkey)
-            if prev_dir is not None and prev_dir != parent:
-                raise Error(
-                    f"Case-colliding directory paths in one patch are unsupported on this target: {prev_dir}, {parent}"
-                )
-            norm_to_dir[pkey] = parent
-    for relative in paths:
-        parent = norm(relative)
-        while "/" in parent:
-            parent = parent.rsplit("/", 1)[0]
-            if parent in norm_to_path:
-                raise Error(f"File/directory type replacement in one patch is unsupported: {norm_to_path[parent]}")
+        if base:
+            raise Error("--base only applies to Git worktrees")
+        deltas, _ = svn_delta(project.config.svn_path, paths)
+        if not deltas:
+            return b""
+        patch = _svn_patch(project.meta, deltas)
+    else:
+        state = read_state(project) if state is None else state
+        root = git_source(project, name, state)
+        if base:
+            reference = git(
+                root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}", no_optional_locks=True
+            ).decode().strip()
+        else:
+            try:
+                reference = effective_base(project, name, state)
+            except Error as exc:
+                if not root.is_dir():
+                    raise Error(f"Workspace is no longer available: {name}") from exc
+                raise Error(f"{exc}; use 'svnwt diff {name} --base <commit>' to choose a comparison point") from exc
+        deltas, selectors = git_delta(root, reference, paths)
+        if not deltas:
+            return b""
+        patch = git(
+            root, "diff-index", "-p", "--text", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--src-prefix=a/", "--dst-prefix=b/", reference, "--", *selectors, no_optional_locks=True,
+        )
+    _verify_generated_patch(patch, deltas)
+    return patch
 
 
 def _unquote_git_c_path(raw: bytes) -> str:
@@ -260,7 +124,7 @@ def _split_patch_lines(patch: bytes) -> List[bytes]:
     return [line[:-1] if line.endswith(b"\r") else line for line in raw_lines]
 
 
-def _verify_generated_patch(patch: bytes, deltas: List[FileDelta]):
+def _verify_generated_patch(patch: bytes, deltas: List[FileDelta]) -> None:
     if not deltas:
         return
     if not patch:
@@ -308,7 +172,7 @@ def _verify_generated_patch(patch: bytes, deltas: List[FileDelta]):
 
 def _validate_raw_patch(patch: bytes) -> List[bytes]:
     if not patch.startswith(b"diff --git "):
-        raise Error("This MVP accepts Git unified patches only")
+        raise Error("Generated patch is not a Git unified diff")
     blocked = (
         b"GIT binary patch", b"Binary files ", b"Property changes on:",
         b"old mode ", b"new mode ", b"rename from ", b"copy from ",
@@ -323,86 +187,5 @@ def _validate_raw_patch(patch: bytes) -> List[bytes]:
                 and line not in {b"deleted file mode 100644", b"deleted file mode 100755"}
             )
         ):
-            raise Error("Binary, property, mode, rename and copy patches are unsupported")
+            raise Error("Generated patch contains unsupported binary, property, mode, rename or copy headers")
     return lines
-
-
-def _validate_merge_pair(source: str, target: str):
-    if source == target:
-        raise Error("Source and target must differ")
-    if source != "svn" and target != "svn":
-        raise Error(
-            f"Direct worktree-to-worktree merge is unsupported ({source} -> {target}); "
-            f"use native Git (e.g. 'git merge svnwt/{source}' or 'git cherry-pick') inside the target worktree, "
-            f"or 'svnwt diff {source}' to export uncommitted changes"
-        )
-
-
-def validate_merge_args(source: str, target: str, *, force: bool = False):
-    _validate_merge_pair(source, target)
-    if force and target != "svn":
-        raise Error("--force is only supported when merging into 'svn'")
-
-
-def merge(project, source: str, target: str, paths=(), dry_run: bool = False, force: bool = False) -> dict:
-    validate_merge_args(source, target, force=force)
-    root = project.workspace(target)
-    baseline = _check_target(project, target, root)
-    extracted = extract_deltas(
-        project, source, paths=paths, include_patch=False, require_aligned_baseline=(source != "svn")
-    )
-    files = sorted(d.path for d in extracted.deltas)
-    transfer = Transfer(source, target, dry_run, files, force=force)
-    if not files:
-        return transfer.result()
-    try:
-        _validate_delta_paths(root, files, is_svn=(target == "svn"))
-        if target == "svn":
-            svn_merge.merge_to_svn(project, extracted, root, transfer)
-        else:
-            base_modes = svn_api.verify_source_matches_baseline(project, extracted, baseline)
-            git_apply.apply_to_worktree(project, root, extracted.deltas, baseline, base_modes, transfer)
-    except (Exception, KeyboardInterrupt) as exc:
-        if not transfer.execution_started and not isinstance(exc, KeyboardInterrupt):
-            if isinstance(exc, Error) and not getattr(exc, "files", None):
-                exc.files = files
-            raise
-        transfer.fail(exc)
-    return transfer.result()
-
-
-def create_from_svn(project, name: str, *, sync: bool = False, paths=()) -> dict:
-    paths = PathSelection(paths).paths
-    for path in paths:
-        contained(project.config.svn_path, path)
-    target_path = project.validate_new_worktree(name)
-    if sync:
-        project.sync()
-    baseline = project.state()["baseline"]
-    extracted = extract_deltas(project, "svn", paths=paths, include_patch=False)
-    files = sorted(d.path for d in extracted.deltas)
-    if not files:
-        raise Error("No SVN changes matched; worktree was not created")
-    _validate_delta_paths(target_path, files, is_svn=False, case_root=project.repo)
-    base_modes = svn_api.verify_source_matches_baseline(project, extracted, baseline)
-    case_collision = git_apply.find_baseline_case_collision(project.repo, baseline, files)
-    if case_collision is not None:
-        actual_rel, expected_rel = case_collision
-        raise Error(
-            f"Case-alias collision with current baseline: '{actual_rel}' vs '{expected_rel}'; "
-            f"worktree was not created"
-        )
-    transfer = Transfer("svn", name, False, files)
-    transfer.begin(transfer.prepare(".", files))
-    try:
-        project.create(name)
-        git_apply.apply_to_worktree(project, target_path, extracted.deltas, baseline, base_modes, transfer)
-    except (Exception, KeyboardInterrupt) as exc:
-        transfer.fail(exc)
-    return {
-        **transfer.result(),
-        "workspace": name,
-        "operation": "create",
-        "baseline": baseline,
-        "from_svn": True,
-    }

@@ -5,7 +5,12 @@ import unittest
 from unittest.mock import patch as mock_patch
 import xml.etree.ElementTree as ET
 
-from svnwt.patch import _validate_delta_paths, _validate_raw_patch, extract, merge
+from svnwt.worktree import create
+from svnwt.maintenance import initialize
+from svnwt.baseline import sync
+from svnwt.state import read_state
+from svnwt.exchange import _validate_delta_paths, merge
+from svnwt.patch import _validate_raw_patch, extract
 from svnwt.process import Error, git, run, svn
 from svnwt import svn as svn_api
 
@@ -15,10 +20,18 @@ except ImportError:
     from support import SvnwtTestCase
 
 
+class SourceIdentityTests(unittest.TestCase):
+    def test_identity_checks_both_normalized_url_and_uuid(self):
+        expected = "file:///repo/a%20b/"
+        self.assertIsNone(svn_api.identity_mismatch("file:///repo/a b", "one", expected, "one"))
+        self.assertEqual(svn_api.identity_mismatch(expected, "other", expected, "one"), "repository UUID")
+        self.assertEqual(svn_api.identity_mismatch("file:///repo/A%20b", "one", expected, "one"), "URL")
+
+
 class SvnGuardTests(SvnwtTestCase):
     def test_rejects_binary_property_mode_file_dir_swap_and_unsafe_patch(self):
         wt = self.initialize()
-        self.project.create("b")
+        create(self.project, "b")
         if os.name == "nt":
             git(wt, "update-index", "--chmod=+x", "app.txt")
         else:
@@ -41,14 +54,14 @@ class SvnGuardTests(SvnwtTestCase):
         with self.assertRaisesRegex(Error, "File/directory type replacement"):
             merge(self.project, "a", "svn")
         with self.assertRaisesRegex(Error, "File/directory type replacement"):
-            _validate_delta_paths(self.project.workspace("b"), ["app.txt", "app.txt/child.txt"], is_svn=False)
+            _validate_delta_paths(read_state(self.project).workspace("b"), ["app.txt", "app.txt/child.txt"], is_svn=False)
         svn_dir = self.project.config.svn_path
         svn(svn_dir, "propset", "custom", "value", "app.txt")
         with self.assertRaises(Error):
             extract(self.project, "svn")
         with self.assertRaises(Error):
-            _validate_delta_paths(self.project.workspace("b"), [".svn/evil"], is_svn=False)
-        self.assertFalse((self.project.workspace("b") / ".svn").exists())
+            _validate_delta_paths(read_state(self.project).workspace("b"), [".svn/evil"], is_svn=False)
+        self.assertFalse((read_state(self.project).workspace("b") / ".svn").exists())
         bad_symlink_del = b"diff --git a/app.txt b/app.txt\ndeleted file mode 120000\n--- a/app.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n"
         with self.assertRaisesRegex(Error, "unsupported"):
             _validate_raw_patch(bad_symlink_del)
@@ -70,7 +83,7 @@ class SvnGuardTests(SvnwtTestCase):
         svn(self.seed, "add", "sub")
         svn(self.seed, "commit", "-m", "nested git")
         with self.assertRaisesRegex(Error, "nested Git"):
-            self.project.sync()
+            sync(self.project)
 
     def test_svn_special_symlink_is_rejected_on_all_platforms(self):
         self.checkout_svn()
@@ -83,7 +96,7 @@ class SvnGuardTests(SvnwtTestCase):
             svn(self.seed, "add", "sym.txt")
         svn(self.seed, "commit", "-m", "add symlink")
         with self.assertRaisesRegex(Error, "svn:special"):
-            self.project.initialize()
+            initialize(self.project)
 
     def test_status_and_scoped_diff_tolerate_unchecked_out_external_while_unscoped_rejects(self):
         self.initialize()

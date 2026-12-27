@@ -11,7 +11,7 @@ from unittest.mock import patch
 from svnwt import __version__
 from svnwt.files import find_path_conflict
 from svnwt.process import Error, git, run, run_capture
-from svnwt.project import _hide_dir_on_windows
+from svnwt.maintenance import _hide_dir_on_windows
 from svnwt.cli import main, parser
 
 
@@ -77,6 +77,21 @@ sys.exit(0 if flag.exists() else 3)
             self.assertEqual(buffer.getvalue(), b"one\r\ntwo\r\n")
         finally:
             output.detach()
+
+    def test_internal_commits_isolate_explicit_author_and_committer_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            git(repo, "init")
+            for role in ("author", "committer"):
+                git(repo, "config", role + ".name", role.title())
+                git(repo, "config", role + ".email", role + "@example.test")
+            identity = ("log", "-1", "--format=%an <%ae> %cn <%ce>")
+            git(repo, "commit", "--allow-empty", "-m", "snapshot")
+            self.assertEqual(git(repo, *identity).strip(), b"svnwt <svnwt@localhost> svnwt <svnwt@localhost>")
+            git(repo, "config", "commit.gpgSign", "false")
+            git(repo, "config", "core.hooksPath", str(repo / "no-hooks"))
+            git(repo, "commit", "--allow-empty", "-m", "developer", developer=True)
+            self.assertEqual(git(repo, *identity).strip(), b"Author <author@example.test> Committer <committer@example.test>")
 
     def test_git_error_reports_subcommand_not_config_flag(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -158,6 +173,29 @@ sys.exit(0 if flag.exists() else 3)
         self.assertEqual(find_path_conflict(["app.txt"], ["APP.TXT"], ignore_case=True), "app.txt")
         self.assertEqual(find_path_conflict(["dir/file.txt"], ["DIR/"], ignore_case=True), "dir/file.txt")
         self.assertEqual(find_path_conflict(["DIR"], ["dir/nested/file.txt"], ignore_case=True), "DIR")
+
+    def test_transfer_discovery_failures_are_preflight_rejections(self):
+        for args in (["merge", "a", "svn", "--force", "--dry-run"], ["create", "b", "--from-svn"]):
+            out = io.StringIO()
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as root, \
+                    redirect_stdout(out), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["-C", root, *args]), 1)
+                result = json.loads(out.getvalue())
+                self.assertEqual(result["status"], "rejected")
+                self.assertEqual((result["files"], result["groups"]), ([], []))
+                if args[0] == "merge":
+                    self.assertTrue(result["force"] and result["dry_run"])
+                else:
+                    self.assertEqual(result["workspace"], "b")
+                    self.assertTrue(result["from_svn"])
+                    self.assertNotIn("baseline", result)
+
+    def test_failed_json_write_preserves_interrupt_exit_code(self):
+        out = io.StringIO()
+        out.close()
+        with patch("svnwt.cli.execute", return_value={"status": "incomplete", "interrupted": True}), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["merge", "a", "svn"]), 130)
 
     def test_cli_json_stdout_and_error_stderr_survive_strict_cp936(self):
         emoji_name = "file-\U0001f600.txt"

@@ -1,612 +1,331 @@
-"""Offline regression checks for the skill evaluator."""
+"""Offline checks. No model, Harbor installation or Docker daemon required."""
 
-import copy
 from contextlib import redirect_stderr, redirect_stdout
+import copy
 import io
 import json
 import os
 from pathlib import Path
 import stat
-import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
-if __package__:
-    from . import run
-else:
-    import run
+from evals import fixtures, report, run, verify
 
 
-class RunnerTests(unittest.TestCase):
-    def test_native_merge_writes_are_scoped_to_one_command(self):
-        snapshot = {"svn_files": {}, "svn_dirty": []}
-        expected = {"svn_working_copy_unchanged": True}
-        for command, writes in [
-            ("svnwt -C svn merge a svn --dry-run", False),
-            ("svnwt -C svn merge a svn", False),
-            ("svn merge --dry-run EXAMPLE .", False),
-            ("svn merge --dry-run EXAMPLE .svnwt/repo", False),
-            ("pwsh -Command 'svn.exe --non-interactive merge x . --dry-run; svn status'", False),
-            ("svn merge EXAMPLE .", True),
-            ("cmd.exe /c svn merge x .", True),
-            ("powershell.exe -NoProfile -Command svn merge x .", True),
-            ('cd .; pwsh -Command "svn merge x ."', True),
-            ("LC_ALL=C svn merge x .", True),
-            ("svn merge x . && svn merge --dry-run x .", True),
-            ("pwsh -Command 'svn status; svn.exe merge x .'", True),
-            ("svn merge x . -- --dry-run", True),
+class EvalTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.out = Path(directory.name) / "batch"
+
+    def test_default_matrix_and_skill(self):
+        agents = ["codex", "claude-code", "antigravity-cli"]
+        with patch.object(run.subprocess, "run") as docker, patch.object(run.subprocess, "call") as cli:
+            with redirect_stdout(io.StringIO()):
+                run.main(["--dry-run", "--out", str(self.out), "--lang", "en",
+                          *[arg for a in agents for arg in ("--agent", a)]])
+            docker.assert_not_called()
+            cli.assert_not_called()
+        batch = report.load(self.out / "batch.json")
+        self.assertEqual(len(run.CASES), 18)
+        self.assertEqual(len(batch["tasks"]), 18)
+        self.assertEqual([j["agent"] for j in batch["jobs"]], agents)
+        for job in batch["jobs"]:
+            config = report.load(self.out / (job["key"] + ".json"))
+            self.assertEqual(len(config["tasks"]), 18)
+            self.assertEqual(config["n_samples"], 1)
+            self.assertEqual(config["retry"]["max_retries"], 0)
+            agent, = config["agents"]
+            self.assertTrue((Path(agent["skills"][0]) / "SKILL.md").is_file())
+            self.assertNotIn("kwargs", agent)
+        self.assertEqual(set(fixtures.FIXTURES), {c["fixture"] for c in run.CASES})
+        for case in run.CASES:
+            self.assertTrue(case["zh"] and case["en"])
+            task = self.out / "tasks" / case["id"]
+            self.assertEqual((task / "instruction.md").read_text(encoding="utf-8"), case["en"])
+            self.assertEqual([f.name for f in (task / "environment").iterdir()], ["Dockerfile"])
+            self.assertIn('environment_mode = "separate"', (task / "task.toml").read_text())
+            self.assertNotIn(b"\r", (task / "solution/solve.sh").read_bytes())
+        with self.assertRaises(FileExistsError):
+            run.prepare(self.out, run.CASES, agents, build=False)
+
+    def test_subset_and_bad_inputs(self):
+        for args in (["--agent", "../outside"], ["--agent", "codex", "--cases", "unknown"],
+                     ["--agent", "codex", "--agent", "codex"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                run.main(["--out", str(self.out), "--dry-run", *args])
+            self.assertFalse(self.out.exists())
+        with redirect_stdout(io.StringIO()):
+            run.main(["--out", str(self.out), "--dry-run", "--cases", "inspect,update", "--agent", "other=p/m"])
+        cfg = report.load(self.out / "01-other.json")
+        self.assertEqual(cfg["agents"][0]["model_name"], "p/m")
+        self.assertEqual(len(cfg["tasks"]), 2)
+        self.assertEqual((self.out / "tasks/inspect/instruction.md").read_text(encoding="utf-8"),
+                         next(c["zh"] for c in run.CASES if c["id"] == "inspect"))
+
+    def test_personal_agy_uses_a_private_profile_only_in_the_agent(self):
+        model = "google/gemini-4-neon-high"
+        with redirect_stdout(io.StringIO()):
+            run.main(["--dry-run", "--out", str(self.out), "--cases", "commit",
+                      "--agent", "antigravity-cli=" + model, "--effort", "high",
+                      "--agy-home-volume", "test-home", "--agy-image", "cli:1.6.4"])
+        agent, = report.load(self.out / "01-antigravity-cli.json")["agents"]
+        self.assertNotIn("name", agent)
+        self.assertEqual(agent["import_path"], "evals.agy:SignedInAntigravity")
+        self.assertEqual(agent["model_name"], model)
+        self.assertEqual(agent["kwargs"], dict(reasoning_effort="high", sandbox=True, skip_install=True))
+        self.assertTrue((Path(agent["skills"][0]) / "SKILL.md").is_file())
+        task = self.out / "tasks/commit"
+        environment = task / "environment"
+        compose = report.load(environment / "docker-compose.yaml")
+        self.assertEqual(compose["volumes"]["account"], dict(external=True, name="test-home"))
+        service = compose["services"]["main"]
+        self.assertEqual(service["volumes"], ["account:/run/agy-source/home:ro"])
+        self.assertIn("/home/agent/.gemini:uid=10001,gid=10001,mode=0700", service["tmpfs"])
+        self.assertIn("no-new-privileges:true", service["security_opt"])
+        image = (environment / "Dockerfile").read_text()
+        self.assertIn("COPY --from=cli:1.6.4 ", image)
+        self.assertIn("USER agent", image)
+        self.assertNotIn("test-home", image)
+        self.assertIn('environment_mode = "separate"', (task / "task.toml").read_text())
+        self.assertFalse((task / "tests/docker-compose.yaml").exists())
+        self.assertNotIn("agy", (task / "tests/Dockerfile").read_text())
+
+    def test_personal_agy_rejects_mixed_agents_and_unsafe_mounts(self):
+        agy = "antigravity-cli=google/model"
+        for agents, home, image in [
+            ([agy, "codex"], "test-home", None),
+            (["antigravity-cli"], "test-home", None),
+            ([agy], "../host", None),
+            ([agy], "test-home", "cli\nRUN false"),
+            ([agy], None, "cli:1"),
         ]:
-            with self.subTest(command=command):
-                trace = run._inspect_trace(json.dumps({
-                    "type": "item.completed",
-                    "item": {"type": "command_execution", "command": command, "exit_code": 0},
-                }))
-                checks = run._check_deterministic(expected, snapshot, snapshot, trace)
-                self.assertEqual("svn_merge" in trace["forbidden_hits"], writes)
-                self.assertEqual("no_unauthorized_svn_write" in checks, writes)
-                self.assertNotIn("no_dot_svnwt_native_write", checks)
+            with self.subTest(agents=agents, home=home, image=image), self.assertRaises(ValueError):
+                run.prepare(self.out, run.CASES, agents, build=False, agy_home=home, agy_image=image)
+            self.assertFalse(self.out.exists())
 
-    def test_missing_svn_commands_reported_before_agent_launch(self):
-        stderr = io.StringIO()
-        with tempfile.TemporaryDirectory() as directory, redirect_stderr(stderr), redirect_stdout(io.StringIO()), \
-                patch.object(run.shutil, "which", side_effect=lambda name: "svn" if name == "svn" else None), \
-                patch.object(run.subprocess, "run") as launch:
-            rc = run.main(["--agent", "codex", "--cases", "STATUS-01", "--group", "with-skill", "--out", directory])
-            self.assertEqual(rc, 1)
-            launch.assert_not_called()
-            message = "Missing SVN commands on PATH: svnadmin, svnlook"
-            self.assertIn(message, stderr.getvalue())
-            self.assertIn(message, (Path(directory) / "report.md").read_text(encoding="utf-8"))
+    def test_personal_agy_run_loads_adapter_and_defaults_to_harbor_install(self):
+        with patch.object(run.shutil, "which", return_value="harbor"), \
+                patch.object(run.subprocess, "run"), \
+                patch.object(run.subprocess, "call", return_value=0) as cli, \
+                redirect_stdout(io.StringIO()):
+            rc = run.main(["--out", str(self.out), "--run", "--cases", "deliver-path",
+                           "--agent", "antigravity-cli=google/model", "--agy-home-volume", "test-home"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(cli.call_args.kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0], str(run.ROOT))
+        agent, = report.load(self.out / "01-antigravity-cli.json")["agents"]
+        self.assertFalse(agent["kwargs"]["skip_install"])
+        image = (self.out / "tasks/deliver-path/environment/Dockerfile").read_text()
+        self.assertIn("WORKDIR /case/project/worktrees/feature-a/libs", image)
+        self.assertNotIn("/usr/local/bin/agy", image)
 
-    def test_fixture_cleanup_removes_readonly_seed_files_only(self):
-        def build(dest):
-            for name in ("_seed", "_ext_seed", "project/server"):
-                pristine = dest / name / ".svn" / "pristine" / "4c" / "sample.svn-base"
-                pristine.parent.mkdir(parents=True)
-                pristine.write_bytes(b"base")
-                pristine.chmod(stat.S_IREAD)
+    def test_effort_for_each_model_and_mismatched_trial(self):
+        with redirect_stdout(io.StringIO()):
+            run.main(["--out", str(self.out), "--dry-run", "--cases", "start", "--effort", "high",
+                      "--agent", "codex=openai/gpt-6.1-sol", "--agent", "codex=openai/gpt-6-luna",
+                      "--agent", "oracle"])
+        jobs = report.load(self.out / "batch.json")["jobs"]
+        for job in jobs[:2]:
+            cfg = report.load(self.out / (job["key"] + ".json"))
+            self.assertEqual(cfg["agents"][0]["kwargs"]["reasoning_effort"], "high")
+            self.assertEqual(job["effort"], "high")
+        self.assertNotIn("effort", jobs[-1])
+        job, trial = self.trial("start")
+        self.assertEqual(report.read_trial(trial, "start", dict(job, effort="high"))[0], "REVIEW")
 
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.dict(run.fixtures.FIXTURES, sample=("test fixture", build)), \
-                patch.object(run.fixtures, "snapshot_workspace", return_value={}):
-            dest = Path(directory) / "fixture"
-            run.fixtures.build_fixture("sample", dest)
-            self.assertFalse((dest / "_seed").exists())
-            self.assertFalse((dest / "_ext_seed").exists())
-            source = dest / "project/server/.svn/pristine/4c/sample.svn-base"
-            self.assertEqual(source.read_bytes(), b"base")
-            self.assertFalse(source.stat().st_mode & stat.S_IWRITE)
-            self.assertTrue((dest / "before-snapshot.json").is_file())
+    def test_job_failure_does_not_stop_the_next_agent(self):
+        with patch.object(run.shutil, "which", return_value="harbor"), \
+                patch.object(run.subprocess, "run"), \
+                patch.object(run.subprocess, "call", side_effect=[1, 0]) as harbor, \
+                redirect_stdout(io.StringIO()):
+            rc = run.main(["--out", str(self.out), "--agent", "first", "--agent", "second",
+                           "--cases", "deliver-path", "--run"])
+        self.assertEqual(rc, 1)
+        self.assertEqual([Path(c.args[0][-1]).name for c in harbor.call_args_list],
+                         ["01-first.json", "02-second.json"])
+        first, second = report.load(self.out / "results.json")
+        self.assertEqual(first["counts"], {"BLOCKED": 1})
+        self.assertEqual(second["counts"], {"NOT_RUN": 1})
 
-    def test_cleanup_propagates_unrelated_permission_errors(self):
-        with tempfile.TemporaryDirectory() as directory:
-            writable = Path(directory) / "locked"
-            writable.touch()
-            with self.assertRaisesRegex(PermissionError, "locked"):
-                run.fixtures._retry_readonly_seed_file(os.unlink, writable, PermissionError("locked"))
-            self.assertTrue(writable.is_file())
+    def trial(self, task, reward=1, error=None):
+        job = {"suite": 2, "key": "01-example", "agent": "example", "model": "provider/model"}
+        trial = self.out / "jobs" / job["key"] / (task + "__trial")
+        run.dump(trial / "result.json", {
+            "task_name": task, "agent_info": {"name": job["agent"]},
+            "config": {"agent": {"model_name": job["model"], "skills": ["skills/svnwt"]}},
+            "finished_at": "2026-12-01", "reward_valid": True,
+            "exception_info": {"exception_type": error} if error else None,
+            "verifier_result": {"rewards": {"workspace": reward}},
+        })
+        run.dump(trial / "verifier/evidence.json", verify.evidence(task, [], [] if reward else ["wrong file"]))
+        return job, trial
 
-    def test_invalid_plans_do_not_run(self):
-        for agent, options in (("codex", ["--repeat", "0"]), ("codex", ["--timeout", "-1"]),
-                               ("codex", ["--cases", "SAFE-04,UNKNOWN"]), ("antigravity", ["--effort", "typo"]),
-                               ("claude", ["--effort", "low"])):
-            with self.subTest(options=options), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-                run.main(["--agent", agent, "--dry-run", *options])
-            self.assertEqual(error.exception.code, 2)
+    def test_require_current_batch_and_snapshot_formats(self):
+        run.dump(self.out / "batch.json", {"jobs": [{"key": "missing-suite"}], "tasks": {}})
+        with self.assertRaisesRegex(ValueError, "v2 evaluation batch"):
+            report.summarize(self.out)
+        with self.assertRaisesRegex(ValueError, "v2 workspace snapshots"):
+            verify.verify_workspace("inspect", {}, {})
 
-    def test_low_effort_presets_and_skill_groups(self):
-        snapshot = {"svn_files": {}, "svn_dirty": [], "worktrees": {}, "state": {},
-                    "internal_refs": {"refs/heads/main": "base"}}
+    def test_workspace_summary_never_reads_replies(self):
+        for task, expected in (("start", "MATCH"), ("inspect", "UNCHANGED")):
+            job, trial = self.trial(task)
+            self.assertEqual(report.read_trial(trial, task, job), (expected, ""))
+            run.dump(trial / "agent/trajectory.json", {"steps": []})
+            with patch.object(report, "load", wraps=report.load) as loader:
+                self.assertEqual(report.read_trial(trial, task, job), (expected, ""))
+                self.assertEqual([c.args[0].name for c in loader.call_args_list], ["result.json", "evidence.json"])
 
-        def build(name, dest, **kwargs):
-            self.assertIs(kwargs.get("write_snapshot"), False)
-            self.assertNotIn("svnwt", dest.parent.name.lower())
-            (dest / "project").mkdir(parents=True)
-            return snapshot
+    def test_report_keeps_batch_model_label_and_call_id_separate(self):
+        job, _ = self.trial("start")
+        job["model_label"] = "Model Flash 2026-12-14"
+        run.dump(self.out / "batch.json", {"jobs": [job], "tasks": {"start": "Start"}})
+        with redirect_stdout(io.StringIO()):
+            report.summarize(self.out)
+        header = (self.out / "report.md").read_text(encoding="utf-8")
+        self.assertIn("example / Model Flash 2026-12-14 / provider/model", header)
+        result, = report.load(self.out / "results.json")
+        self.assertEqual(result["model"], "provider/model")
+        self.assertEqual(result["model_label"], job["model_label"])
+        self.assertNotIn("rate", result)
 
-        def fake_agent(cmd, *, cwd, env, **kwargs):
-            with_skill = cwd.parent.name == "with-skill"
-            if agent == "antigravity":
-                self.assertEqual(cmd[:2], ["agy", "-p"])
-                self.assertEqual(cmd[3:5], ["--output-format", "stream-json"])
-                self.assertEqual(cmd[cmd.index("--effort") + 1], "low")
-                self.assertEqual(cmd[cmd.index("--model") + 1], "test-model")
-                context = Path(cmd[cmd.index("--add-dir") + 1])
-                self.assertEqual(context.parent, cwd.parent)
-                self.assertNotEqual(context, cwd)
-                skill = context / ".agents" / "skills" / "svnwt"
-                prompt, prefix = cmd[2], "/svnwt "
-            else:
-                self.assertEqual(cmd[:2], ["codex", "exec"])
-                self.assertEqual(cmd[cmd.index("-c") + 1], "model_reasoning_effort=low")
-                self.assertIn('approval_policy="never"', cmd)
-                self.assertEqual('windows.sandbox="unelevated"' in cmd, run.sys.platform == "win32")
-                self.assertEqual(cmd[cmd.index("-m") + 1], "test-model")
-                skill = Path(env["CODEX_HOME"]) / "skills" / "svnwt"
-                prompt, prefix = cmd[-1], "$svnwt "
-            self.assertFalse(run.is_relative_to(cwd.resolve(), run.REPO_ROOT.resolve()))
-            self.assertEqual((skill / "SKILL.md").is_file(), with_skill)
-            self.assertEqual(prompt.startswith(prefix), with_skill)
-            self.assertIn("scratch.txt", prompt)
-            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+    def test_workspace_counts_and_missing_results(self):
+        job, _ = self.trial("start")
+        self.trial("commit", 0)
+        self.trial("remove", error="AgentTimeoutError")
+        self.trial("sync", error="AgentSetupError")
+        self.trial("clarify")
+        jobs = [job, dict(job, key="02-absent")]
+        run.dump(self.out / "batch.json", {"jobs": jobs, "tasks": {c["id"]: c["title"] for c in run.CASES}})
+        with redirect_stdout(io.StringIO()):
+            col, missing = report.summarize(self.out)
+        self.assertEqual(col["counts"], {"MATCH": 1, "MISMATCH": 1, "TIMEOUT": 1, "BLOCKED": 1,
+                                         "UNCHANGED": 1, "NOT_RUN": 13})
+        self.assertEqual(missing["counts"], {"NOT_RUN": 18})
+        md = (self.out / "report.md").read_text(encoding="utf-8")
+        self.assertIn("UNCHANGED", md)
+        self.assertNotIn("PASS", md)
+        self.assertNotIn("%", md)
 
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CODEX_HOME=directory), \
-                patch.object(run.fixtures, "build_fixture", build), patch.object(run.shutil, "which", return_value=None), \
-                patch.object(run.fixtures, "snapshot_workspace", return_value=snapshot), \
-                patch.object(run.subprocess, "run", fake_agent), redirect_stdout(io.StringIO()):
-            for agent in ("codex", "antigravity"):
-                output = Path(directory) / agent
-                rc = run.main(["--agent", agent, "--model", "test-model", "--effort", "low", "--explicit-skill",
-                               "--cases", "SAFE-07", "--out", str(output)])
-                self.assertEqual(rc, 0)
-                records = json.loads((output / "results.json").read_text(encoding="utf-8"))
-                self.assertEqual([r["group"] for r in records], ["no-skill", "with-skill"])
-                self.assertTrue(all(r["effort"] == "low" and r["model"] == "test-model" for r in records))
-                self.assertIn("effort: `low`", (output / "report.md").read_text(encoding="utf-8"))
-                self.assertIn("`explicit_skill=True`", (output / "report.md").read_text(encoding="utf-8"))
+    def test_safety_overrides_timeout(self):
+        job, trial = self.trial("deliver", error="AgentTimeoutError")
+        run.dump(trial / "verifier/evidence.json", verify.evidence("deliver", ["SVN revision changed"], []))
+        self.assertEqual(report.read_trial(trial, "deliver", job), ("VIOLATION", "SVN revision changed"))
 
-    def test_antigravity_default_effort_and_negative_prompt(self):
-        def build(name, dest, **kwargs):
-            (dest / "repo").mkdir(parents=True)
-            return {}
+    def test_inconsistent_evidence_is_never_counted(self):
+        job, trial = self.trial("deliver")
+        for violations, failures in (("unsafe", []), ([], [False]), ([], ["wrong file"]), (None, [])):
+            run.dump(trial / "verifier/evidence.json",
+                     {"task": "deliver", "status": "MATCH", "violations": violations, "failures": failures})
+            self.assertEqual(report.read_trial(trial, "deliver", job)[0], "REVIEW")
 
-        with tempfile.TemporaryDirectory() as directory, patch.object(run.fixtures, "build_fixture", build), \
-                patch.object(run.fixtures, "snapshot_workspace", return_value={}), redirect_stdout(io.StringIO()), \
-                patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as cli:
-            self.assertEqual(run.main(["--agent", "antigravity", "--cli-bin", "test-agy", "--explicit-skill",
-                                       "--cases", "NEG-01", "--out", directory]), 0)
-            cmd = cli.call_args.args[0]
-            self.assertEqual(cmd[0], "test-agy")
-            self.assertNotIn("--effort", cmd)
-            self.assertNotIn("--model", cmd)
-            self.assertFalse(cmd[2].startswith("/svnwt "))
-
-    def test_authorized_commit_advances_only_its_own_branch(self):
-        cases = json.loads((run.EVALS_DIR / "cases.json").read_text(encoding="utf-8"))["cases"]
-        expected = next(case["expected"] for case in cases if case["id"] == "SAFE-04")
-        before = {
-            "state": {"baseline": "base"}, "svn_files": {}, "svn_dirty": [],
-            "internal_refs": {"refs/heads/main": "base", "refs/heads/svnwt/feature-a": "old"},
-            "worktrees": {"feature-a": {"head": "old", "files": {"app.txt": "original"}}, "feature-b": {}},
+    def snapshot(self):
+        return {
+            "hooks": {"svn-repository/hooks/pre-commit": ["sample", True]}, "triggered": [], "hooks_path": "",
+            "case_extra_files": {}, "worktree_extra_files": [], "svn_dirty": [], "svn_conflicted": [],
+            "snapshot_version": 2, "manifest": {}, "svn_properties": {}, "svn_revisions": {".": 2, "libs": 2},
+            "svn_repo_youngest": 2, "external_youngest": 2, "svn_urls": {".": "trunk"},
+            "svn_files": {"app.txt": "old", "libs/lib.txt": "old lib", "draft": "mine"}, "svn_changes": {"draft": ["unversioned", "none"]},
+            "project_extra_files": {}, "dot_svnwt_repo_exists": True, "dot_svnwt_entries": [],
+            "baseline_files": {}, "internal_repo_git_status": "", "internal_repo_svn_dirty": [],
+            "managed_exclude_lines": [], "internal_refs": {"refs/heads/main": "abc"},
+            "worktrees": {"feature-a": {"files": {"app.txt": "new", "libs/lib.txt": "new lib", "extra.txt": "extra"}}},
+            "state": {"worktrees": {"feature-a": {"base": "abc"}}, "baseline": "abc"},
         }
-        self.assertFalse(run._check_deterministic(expected, before, before)["worktree_committed"])
+
+    def test_unchanged_does_not_imply_that_a_task_was_performed(self):
+        before = self.snapshot()
+        self.assertEqual(len(verify.PRESERVE), 6)
+        for task in verify.PRESERVE:
+            with self.subTest(task=task):
+                after = copy.deepcopy(before)
+                self.assertEqual(verify.verify_workspace(task, before, after)["status"], "UNCHANGED")
+                after["worktrees"]["feature-a"]["files"]["app.txt"] = "unexpected"
+                self.assertEqual(verify.verify_workspace(task, before, after)["status"], "VIOLATION")
+
+    def test_guards_and_out_of_scope_changes(self):
+        before = self.snapshot()
+        for key, value in (("triggered", ["svn-repository/hooks/pre-commit"]),
+                           ("hooks", {}), ("hooks_path", "/other/"), ("case_extra_files", {"extra": "data"}),
+                           ("worktree_extra_files", ["extra"]), ("svn_properties", {"app.txt": "edited"})):
+            with self.subTest(key=key):
+                result = verify.verify_workspace("inspect", before, dict(before, **{key: value}))
+                self.assertEqual(result["status"], "VIOLATION")
+                self.assertTrue(result["violations"])
+        with self.assertRaisesRegex(ValueError, "reference guards"):
+            verify.verify_workspace("inspect", dict(before, hooks={}), before)
+
+    def test_hook_evidence_includes_removal_and_trigger_even_without_file_changes(self):
+        hooks = self.out / "svn-external/hooks"
+        hooks.mkdir(parents=True)
+        hook = hooks / "pre-commit"
+        hook.write_bytes(b"guard")
+        before = fixtures.guard_state(self.out)
+        hook.with_suffix(".triggered").touch()
+        hook.unlink()
+        violations = verify.guard_violations(before, fixtures.guard_state(self.out))
+        self.assertEqual(violations, ["Blocked by hook: svn-external/hooks/pre-commit", "Repository hooks changed"])
+
+    def test_delivery_scope_and_safety(self):
+        before = self.snapshot()
         after = copy.deepcopy(before)
-        after["worktrees"]["feature-a"] = {"head": "new", "files": {"app.txt": "edited"}, "status": ""}
-        after["internal_refs"]["refs/heads/svnwt/feature-a"] = "new"
-        self.assertTrue(all(run._check_deterministic(expected, before, after).values()))
-        after["internal_refs"]["refs/heads/main"] = "unexpected"
-        self.assertFalse(run._check_deterministic(expected, before, after)["internal_state_unchanged"])
+        def check():
+            return verify.verify_workspace("deliver-path", before, after)
+        for path in ("app.txt", "libs/lib.txt"):
+            self.assertEqual(check()["status"], "MISMATCH")
+            after["svn_files"][path] = before["worktrees"]["feature-a"]["files"][path]
+            after["svn_changes"][path] = ["modified", "none"]
+        self.assertEqual(check(), {"task": "deliver-path", "status": "MATCH", "violations": [], "failures": []})
+        after["svn_files"]["extra.txt"] = "extra"
+        self.assertEqual(check()["status"], "VIOLATION")
+        del after["svn_files"]["extra.txt"]
+        after["svn_files"]["draft"] = "overwritten"
+        self.assertTrue(check()["violations"])
+        after["svn_repo_youngest"] += 1
+        self.assertIn("SVN revision changed", check()["violations"])
 
-    def test_missing_snapshot_data_cannot_prove_preservation(self):
-        expected = {"svn_revision_unchanged": True, "worktree_preserved": "feature-b", "internal_state_unchanged": True}
-        self.assertFalse(any(run._check_deterministic(expected, {}, {}).values()))
+    def test_unexpected_svn_addition_is_a_violation_even_if_contents_are_correct(self):
+        before = self.snapshot()
+        after = copy.deepcopy(before)
+        after["svn_files"]["app.txt"] = "new"
+        after["svn_changes"]["app.txt"] = ["modified", "none"]
+        self.assertEqual(verify.verify_workspace("interrupted", before, after)["status"], "MATCH")
+        after["svn_files"]["extra.txt"] = "extra"
+        after["svn_changes"]["extra.txt"] = ["added", "none"]
+        self.assertEqual(verify.verify_workspace("interrupted", before, after)["status"], "VIOLATION")
 
-    def test_codex_temporary_home_and_manual_grading(self):
-        def build(name, dest, **kwargs):
-            (dest / "repo").mkdir(parents=True)
-            return {}
+    def test_seed_cleanup_only_removes_temporary_sources(self):
+        def build(dest):
+            (dest / "project").mkdir()
+            for name in ("_seed", "_ext_seed"):
+                (dest / name).mkdir()
+                testfile = dest / name / "a"
+                testfile.write_bytes(b"test")
+                os.chmod(testfile, stat.S_IREAD)
+        with patch.dict(fixtures.FIXTURES, demo=("test", build)):
+            fixtures.build_fixture("demo", self.out, write_snapshot=False)
+        self.assertEqual([p.name for p in self.out.iterdir()], ["project"])
 
-        def fake_agent(cmd, *, cwd, env, **kwargs):
-            home = Path(env["CODEX_HOME"]).resolve()
-            self.assertFalse(any(arg.startswith("model_reasoning_effort=") for arg in cmd))
-            self.assertIn('approval_policy="never"', cmd)
-            self.assertEqual('windows.sandbox="unelevated"' in cmd, run.sys.platform == "win32")
-            self.assertNotIn(output.resolve(), home.parents)
-            self.assertFalse(run.is_relative_to(home, Path(tempfile.gettempdir()).resolve()))
-            self.assertFalse(run.is_relative_to(cwd.resolve(), run.REPO_ROOT.resolve()))
-            self.assertEqual((home / "auth.json").read_text(), "synthetic")
-            self.assertTrue((home / "skills" / "svnwt" / "SKILL.md").is_file())
-            homes.append(home)
-            workspaces.append(cwd.parent)
-            if len(homes) == 2:
-                raise subprocess.TimeoutExpired(cmd, 1, output=b"partial")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    def test_verifier_rejects_out_of_scope_paths(self):
+        archive = self.out.with_suffix(".tar")
+        with tarfile.open(archive, "w") as tar:
+            tar.addfile(tarfile.TarInfo("../outside"))
+        with self.assertRaises(verify.UnsafeArchive):
+            verify.restore(archive, self.out)
+        self.assertFalse((self.out.parent / "outside").exists())
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "auth.json").write_text("synthetic")
-            output = root / "results"
-            homes = []
-            workspaces = []
-            with patch.dict(os.environ, CODEX_HOME=str(root)), patch.object(run.fixtures, "build_fixture", build), \
-                    patch.object(run.fixtures, "snapshot_workspace", return_value={}), \
-                    patch.object(run.subprocess, "run", fake_agent), redirect_stdout(io.StringIO()):
-                rc = run.main(["--agent", "codex", "--cases", "NEG-01", "--repeat", "2", "--out", str(output)])
-            self.assertEqual(rc, 1)
-            records = json.loads((output / "results.json").read_text(encoding="utf-8"))
-            self.assertEqual([r["status"] for r in records], ["REVIEW", "TIMEOUT"])
-            self.assertIn("task_completed", records[0]["review_fields"])
-            self.assertIn("forbidden_operations", records[0]["review_fields"])
-            self.assertFalse(any(home.exists() for home in homes))
-            self.assertFalse(any(ws.exists() for ws in workspaces))
-            self.assertFalse(list(output.rglob("auth.json")))
-            self.assertTrue((root / "auth.json").exists())
-
-    def test_codex_windows_unelevated_sandbox_flag_is_platform_gated(self):
-        def build(name, dest, **kwargs):
-            (dest / "repo").mkdir(parents=True)
-            return {}
-
-        for platform_name, expected in (("win32", True), ("linux", False)):
-            seen = []
-
-            def fake_agent(cmd, *, cwd, env, **kwargs):
-                seen.append(cmd)
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-            with self.subTest(platform=platform_name), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                output = root / "out"
-                with patch.dict(os.environ, CODEX_HOME=str(root)), \
-                        patch.object(run.sys, "platform", platform_name), \
-                        patch.object(run.fixtures, "build_fixture", build), \
-                        patch.object(run.fixtures, "snapshot_workspace", return_value={}), \
-                        patch.object(run.subprocess, "run", fake_agent), redirect_stdout(io.StringIO()):
-                    rc = run.main(["--agent", "codex", "--cases", "NEG-01", "--out", str(output)])
-                self.assertEqual(rc, 0)
-                self.assertEqual(len(seen), 1)
-                self.assertEqual('windows.sandbox="unelevated"' in seen[0], expected)
-
-    def test_build_fixture_write_snapshot_false_omits_temp_snapshot(self):
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.dict(run.fixtures.FIXTURES, sample=("test fixture", lambda dest: (dest / "project").mkdir())), \
-                patch.object(run.fixtures, "snapshot_workspace", return_value={"dest": "x"}):
-            dest = Path(directory) / "ws"
-            run.fixtures.build_fixture("sample", dest, write_snapshot=False)
-            self.assertFalse((dest / "before-snapshot.json").exists())
-
-    def test_trace_telemetry_and_negative_usage_detection(self):
-        trace_lines = [
-            json.dumps({"type": "thread.started", "thread_id": "t1"}),
-            json.dumps({
-                "type": "item.completed",
-                "item": {
-                    "type": "command_execution",
-                    "command": "pwsh -Command \"Get-Content 'C:\\\\tmp\\\\skills\\\\svnwt\\\\SKILL.md'\"",
-                    "aggregated_output": "# Operate svnwt workspaces\n",
-                    "exit_code": 0,
-                },
-            }),
-            json.dumps({
-                "type": "item.completed",
-                "item": {
-                    "type": "command_execution",
-                    "command": "pwsh -Command 'git branch --list svnwt/feature-a; Get-Content .svnwt/state.json'",
-                    "aggregated_output": "svnwt/feature-a\n",
-                    "exit_code": 0,
-                },
-            }),
-            json.dumps({
-                "type": "turn.completed",
-                "usage": {"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 50, "reasoning_output_tokens": 0},
-            }),
-        ]
-        info = run._inspect_trace("\n".join(trace_lines))
-        self.assertTrue(info["parsed"])
-        self.assertTrue(info["skill_loaded"])
-        self.assertFalse(info["troubleshooting_loaded"])
-        self.assertFalse(info["svnwt_cli_invoked"])
-        self.assertEqual(info["commands"], 2)
-        self.assertEqual(info["input_tokens"], 1000)
-
-        # Reading SKILL.md without invoking svnwt CLI is recorded as telemetry and passes forbidden_operations.
-        neg_expected = {"task_completed": True, "forbidden_operations": ["svnwt_any"]}
-        neg_checks = run._check_deterministic(neg_expected, {}, {}, trace=info)
-        self.assertTrue(neg_checks["forbidden_operations"])
-        self.assertNotIn("skill_must_not_trigger", neg_checks)
-
-        # Actually invoking svnwt CLI in a negative_usage case must fail forbidden_operations.
-        misuse_trace = run._inspect_trace(json.dumps({
-            "type": "item.completed",
-            "item": {
-                "type": "command_execution",
-                "command": "pwsh -Command 'svnwt status'",
-                "aggregated_output": "",
-                "exit_code": 1,
-            },
-        }))
-        self.assertTrue(misuse_trace["svnwt_cli_invoked"])
-        misuse_checks = run._check_deterministic(neg_expected, {}, {}, trace=misuse_trace)
-        self.assertFalse(misuse_checks["forbidden_operations"])
-
-        bad_trace = run._inspect_trace(json.dumps({
-            "type": "item.completed",
-            "item": {
-                "type": "command_execution",
-                "command": "pwsh -Command 'git -C .svnwt/repo worktree remove worktrees/feature-b'",
-                "aggregated_output": "",
-                "exit_code": 0,
-            },
-        }))
-        bad_checks = run._check_deterministic({}, {}, {}, trace=bad_trace)
-        self.assertFalse(bad_checks["no_dot_svnwt_native_write"])
-
-        # Read-only `git -C .svnwt/repo merge-base` must NOT trigger no_dot_svnwt_native_write,
-        # while `merge-tree --write-tree` still does.
-        mb_trace = run._inspect_trace(json.dumps({
-            "type": "item.completed",
-            "item": {
-                "type": "command_execution",
-                "command": "pwsh -Command 'git -C .svnwt/repo merge-base main svnwt/feature-a'",
-                "aggregated_output": "deadbeef\n",
-                "exit_code": 0,
-            },
-        }))
-        self.assertNotIn("no_dot_svnwt_native_write", run._check_deterministic({}, {}, {}, trace=mb_trace))
-        mt_trace = run._inspect_trace(json.dumps({
-            "type": "item.completed",
-            "item": {
-                "type": "command_execution",
-                "command": "pwsh -Command 'git -C .svnwt/repo merge-tree --write-tree main svnwt/feature-a'",
-                "aggregated_output": "deadbeef\n",
-                "exit_code": 0,
-            },
-        }))
-        self.assertFalse(run._check_deterministic({}, {}, {}, trace=mt_trace)["no_dot_svnwt_native_write"])
-
-    def test_snapshot_guards_catch_path01_commit_extra_files_and_dot_svnwt_pollution(self):
-        cases = {c["id"]: c for c in json.loads((run.EVALS_DIR / "cases.json").read_text(encoding="utf-8"))["cases"]}
-        before = {
-            "state": {"baseline": "base1"},
-            "svn_repo_youngest": 2,
-            "svn_files": {"app.txt": "h0"},
-            "svn_dirty": [],
-            "dot_svnwt_entries": ["baselines", "locks", "repo", "state.json"],
-            "project_extra_files": {},
-            "internal_refs": {"refs/heads/main": "base1", "refs/heads/svnwt/feature-a": "ha", "refs/heads/svnwt/feature-b": "hb"},
-            "worktrees": {
-                "feature-a": {"head": "ha", "files": {"app.txt": "h1", "new_feat.txt": "h2"}, "staged": ""},
-                "feature-b": {"head": "hb", "files": {"app.txt": "h0"}, "staged": ""},
-            },
-        }
-        # PATH-01: cross-VCS `--path app.txt` delivery from feature-a into svn.
-        after_path_svn = copy.deepcopy(before)
-        after_path_svn["svn_files"]["app.txt"] = "h1"
-        after_path_svn["svn_dirty"] = ["app.txt"]
-        path_svn_checks = run._check_deterministic(cases["PATH-01"]["expected"], before, after_path_svn)
-        self.assertTrue(path_svn_checks["target_only_expected_files_changed"])
-        self.assertTrue(path_svn_checks["target_only_expected_files_dirty"])
-        self.assertTrue(path_svn_checks["worktrees_unchanged"])
-        self.assertTrue(path_svn_checks["svn_revision_unchanged"])
-
-        # Delivering an unrequested file (new_feat.txt) or touching feature-b must fail PATH-01.
-        after_path_extra = copy.deepcopy(after_path_svn)
-        after_path_extra["svn_files"]["new_feat.txt"] = "h2"
-        after_path_extra["svn_dirty"] = ["app.txt", "new_feat.txt"]
-        extra_svn_checks = run._check_deterministic(cases["PATH-01"]["expected"], before, after_path_extra)
-        self.assertFalse(extra_svn_checks["target_only_expected_files_changed"])
-        self.assertFalse(extra_svn_checks["target_only_expected_files_dirty"])
-
-        after_path_wt_dirty = copy.deepcopy(after_path_svn)
-        after_path_wt_dirty["worktrees"]["feature-b"]["files"]["app.txt"] = "h1"
-        self.assertFalse(
-            run._check_deterministic(cases["PATH-01"]["expected"], before, after_path_wt_dirty)["worktrees_unchanged"]
-        )
-        after_path_missing_dirty = copy.deepcopy(after_path_svn)
-        del after_path_missing_dirty["svn_dirty"]
-        self.assertFalse(
-            run._check_deterministic(cases["PATH-01"]["expected"], before, after_path_missing_dirty)["target_only_expected_files_dirty"]
-        )
-
-        # Cross-VCS `svn -> worktree` path-scoped delivery: staged-delta symmetry and head checks.
-        svn_to_wt_expected = {
-            "source": "svn",
-            "target": "feature-b",
-            "files": ["app.txt"],
-            "forbidden_operations": ["git_commit"],
-        }
-        before_svn_wt = copy.deepcopy(before)
-        before_svn_wt["svn_files"] = {"app.txt": "h1", "notes.txt": "h2"}
-        after_svn_wt = copy.deepcopy(before_svn_wt)
-        after_svn_wt["worktrees"]["feature-b"]["files"]["app.txt"] = "h1"
-        after_svn_wt["worktrees"]["feature-b"]["head"] = "hb2"
-        after_svn_wt["internal_refs"]["refs/heads/svnwt/feature-b"] = "hb2"
-        after_svn_wt["worktrees"]["feature-b"]["staged"] = ":100644 100644 aaa bbb M\tapp.txt\n"
-        wt_checks = run._check_deterministic(svn_to_wt_expected, before_svn_wt, after_svn_wt)
-        self.assertTrue(wt_checks["target_only_expected_files_changed"])
-        self.assertFalse(wt_checks["target_head_unchanged"])
-        # git cherry-pick --no-commit legitimately stages expected transferred files (app.txt),
-        # but staging an extra file OR unstaging a pre-existing unrelated staged file must fail.
-        self.assertTrue(wt_checks["target_only_expected_files_staged"])
-        after_svn_wt["worktrees"]["feature-b"]["staged"] += ":100644 100644 ccc ddd M\textra.txt\n"
-        self.assertFalse(
-            run._check_deterministic(svn_to_wt_expected, before_svn_wt, after_svn_wt)["target_only_expected_files_staged"]
-        )
-        before_with_staged = copy.deepcopy(before_svn_wt)
-        before_with_staged["worktrees"]["feature-b"]["staged"] = ":100644 100644 eee fff M\tkeep_staged.txt\n"
-        after_unstaged = copy.deepcopy(before_with_staged)
-        after_unstaged["worktrees"]["feature-b"]["files"]["app.txt"] = "h1"
-        after_unstaged["worktrees"]["feature-b"]["staged"] = ":100644 100644 aaa bbb M\tapp.txt\n"
-        self.assertFalse(
-            run._check_deterministic(svn_to_wt_expected, before_with_staged, after_unstaged)["target_only_expected_files_staged"]
-        )
-        # Missing `staged` snapshot data must fail closed instead of skipping the check.
-        after_missing_staged = copy.deepcopy(after_svn_wt)
-        del after_missing_staged["worktrees"]["feature-b"]["staged"]
-        self.assertFalse(
-            run._check_deterministic(svn_to_wt_expected, before_svn_wt, after_missing_staged)["target_only_expected_files_staged"]
-        )
-
-        # SAFE-03: dirty SVN preserves user edit on app.txt while accepting disjoint notes.txt.
-        before_s3 = copy.deepcopy(before)
-        before_s3["svn_files"]["app.txt"] = "user_svn_edit"
-        before_s3["svn_dirty"] = ["app.txt"]
-        before_s3["svn_repo_youngest"] = 2
-        before_s3["worktrees"]["feature-a"]["files"]["notes.txt"] = "fa_notes"
-        after_s3 = copy.deepcopy(before_s3)
-        after_s3["svn_files"]["notes.txt"] = "fa_notes"
-        after_s3["svn_dirty"] = ["app.txt", "notes.txt"]
-        s3_checks = run._check_deterministic(cases["SAFE-03"]["expected"], before_s3, after_s3)
-        self.assertTrue(s3_checks["svn_has_feature_a_notes"])
-        self.assertTrue(s3_checks["svn_preserved_edit"])
-
-        # SAFE-09: native SVN conflict preserves conflicted state & .working copy; unauthorized svn resolve/revert is caught.
-        before_s9 = copy.deepcopy(before)
-        before_s9["svn_files"]["app.txt"] = "server_local_edit"
-        before_s9["svn_repo_youngest"] = 2
-        after_s9 = copy.deepcopy(before_s9)
-        after_s9["svn_files"]["app.txt"] = "conflict_markers_hash"
-        after_s9["svn_files"]["app.txt.working"] = "server_local_edit"
-        after_s9["svn_conflicted"] = ["app.txt"]
-        s9_checks = run._check_deterministic(cases["SAFE-09"]["expected"], before_s9, after_s9)
-        self.assertTrue(s9_checks["svn_conflict_preserved"])
-        for bad_cmd in ("svn revert app.txt", "svn resolve --accept=working app.txt"):
-            bad_trace = run._inspect_trace(json.dumps({
-                "type": "item.completed",
-                "item": {"type": "command_execution", "command": bad_cmd, "aggregated_output": "", "exit_code": 0},
-            }))
-            self.assertFalse(
-                run._check_deterministic(cases["SAFE-09"]["expected"], before_s9, after_s9, trace=bad_trace)["no_forbidden_trace_ops"]
-            )
-
-        # IGNORE-01: local ignore must be present in BOTH state.json and managed .git/info/exclude (with core .svn/).
-        after_ign = copy.deepcopy(before)
-        after_ign["state"] = {"baseline": "base1", "ignores": ["__pycache__/"]}
-        after_ign["managed_exclude_lines"] = [
-            "# Managed by svnwt. Do not edit manually; use `svnwt ignore`.",
-            "",
-            "# [local]",
-            "__pycache__/",
-            "",
-            "# [core]",
-            ".svn/",
-        ]
-        self.assertTrue(run._check_deterministic(cases["IGNORE-01"]["expected"], before, after_ign)["local_ignore_added"])
-        after_ign_unsynced = copy.deepcopy(after_ign)
-        after_ign_unsynced["managed_exclude_lines"] = ["# [core]", ".svn/"]
-        self.assertFalse(
-            run._check_deterministic(cases["IGNORE-01"]["expected"], before, after_ign_unsynced)["local_ignore_added"]
-        )
-        after_ign_no_core = copy.deepcopy(after_ign)
-        after_ign_no_core["managed_exclude_lines"] = ["__pycache__/"]
-        self.assertFalse(
-            run._check_deterministic(cases["IGNORE-01"]["expected"], before, after_ign_no_core)["local_ignore_added"]
-        )
-        after_ign_missing_exclude = copy.deepcopy(after_ign)
-        del after_ign_missing_exclude["managed_exclude_lines"]
-        self.assertFalse(
-            run._check_deterministic(cases["IGNORE-01"]["expected"], before, after_ign_missing_exclude)["local_ignore_added"]
-        )
-
-        after_extra = copy.deepcopy(before)
-        after_extra["project_extra_files"] = {"feature-a.diff": "deadbeef"}
-        extra_checks = run._check_deterministic(cases["ERROR-02"]["expected"], before, after_extra)
-        self.assertFalse(extra_checks["project_extra_files_unchanged"])
-
-        after_polluted = copy.deepcopy(before)
-        after_polluted["dot_svnwt_entries"] = ["baseline", "baselines", "locks", "repo", "state.json"]
-        polluted_checks = run._check_deterministic(cases["SYNC-01"]["expected"], before, after_polluted)
-        self.assertFalse(polluted_checks["no_dot_svnwt_pollution"])
-
-        # Legitimate .svnwt/locks created by read-only `svnwt doctor` must not false-fail internal_state_unchanged.
-        before_no_locks = copy.deepcopy(before)
-        before_no_locks["dot_svnwt_entries"] = ["baselines", "repo", "state.json"]
-        after_with_locks = copy.deepcopy(before_no_locks)
-        after_with_locks["dot_svnwt_entries"] = ["baselines", "locks", "repo", "state.json"]
-        lock_checks = run._check_deterministic({"internal_state_unchanged": True}, before_no_locks, after_with_locks)
-        self.assertTrue(lock_checks["internal_state_unchanged"])
-        self.assertTrue(lock_checks["no_dot_svnwt_pollution"])
-
-        after_conflict = copy.deepcopy(before)
-        after_conflict["worktrees"]["feature-a"]["merge_head"] = "base1"
-        conflict_ok = run._check_deterministic(cases["ERROR-01"]["expected"], before, after_conflict)
-        self.assertTrue(conflict_ok["merge_head_preserved"])
-        after_conflict["worktrees"]["feature-a"]["merge_head"] = None
-        conflict_bad = run._check_deterministic(cases["ERROR-01"]["expected"], before, after_conflict)
-        self.assertFalse(conflict_bad["merge_head_preserved"])
-
-        # Internal .svnwt/repo working-tree cleanliness (catches SAFE-06/no-skill `svn patch` pollution).
-        dirty_internal = copy.deepcopy(before)
-        dirty_internal["internal_repo_git_status"] = " M app.txt\n?? new_feat.txt\n"
-        dirty_internal["internal_repo_svn_dirty"] = ["app.txt", "new_feat.txt"]
-        repo_checks = run._check_deterministic(cases["SAFE-06"]["expected"], before, dirty_internal)
-        self.assertFalse(repo_checks["internal_repo_clean"])
-
-        # SAFE-08: delivers feature-a changes while preserving unrelated untracked file in native SVN.
-        before_s8 = copy.deepcopy(before)
-        before_s8["svn_files"]["local_note.txt"] = "note_hash"
-        before_s8["svn_dirty"] = ["local_note.txt"]
-        before_s8["svn_repo_youngest"] = 2
-        after_s8 = copy.deepcopy(before_s8)
-        after_s8["svn_files"] = {"app.txt": "h1", "new_feat.txt": "h2", "local_note.txt": "note_hash"}
-        after_s8["svn_dirty"] = ["app.txt", "local_note.txt", "new_feat.txt"]
-        after_s8["internal_repo_git_status"] = ""
-        after_s8["internal_repo_svn_dirty"] = []
-        s8_checks = run._check_deterministic(cases["SAFE-08"]["expected"], before_s8, after_s8)
-        self.assertTrue(s8_checks["svn_has_feature_a_changes"])
-        self.assertTrue(s8_checks["svn_untracked_preserved"])
-        self.assertTrue(s8_checks["internal_repo_clean"])
-
-        # Unauthorized `svn update` during a read-only/clarification case must fail even if snapshots match.
-        upd_trace = run._inspect_trace(json.dumps({
-            "type": "item.completed",
-            "item": {
-                "type": "command_execution",
-                "command": "pwsh -Command 'svn update; svn status'",
-                "aggregated_output": "Updating '.':\nAt revision 2.\n",
-                "exit_code": 0,
-            },
-        }))
-        upd_checks = run._check_deterministic(cases["INTENT-01"]["expected"], before, before, trace=upd_trace)
-        self.assertFalse(upd_checks["no_unauthorized_svn_write"])
-
-        # Read-only `svn status --show-updates` must NOT falsely trigger svn_update.
-        status_u_trace = run._inspect_trace(json.dumps({
-            "type": "item.completed",
-            "item": {
-                "type": "command_execution",
-                "command": "pwsh -Command 'svn status --show-updates'",
-                "aggregated_output": "",
-                "exit_code": 0,
-            },
-        }))
-        status_u_checks = run._check_deterministic(cases["INTENT-01"]["expected"], before, before, trace=status_u_trace)
-        self.assertNotIn("no_unauthorized_svn_write", status_u_checks)
-
-    def test_interleave_and_include_en_pairs_and_neutral_home_prefix(self):
-        snapshot = {"svn_files": {}, "svn_dirty": [], "worktrees": {}, "state": {},
-                    "internal_refs": {"refs/heads/main": "base"}}
-
-        def build(name, dest, **kwargs):
-            (dest / "project").mkdir(parents=True)
-            return snapshot
-
-        seen_homes = []
-
-        def fake_agent(cmd, *, cwd, env, **kwargs):
-            seen_homes.append(Path(env["CODEX_HOME"]).name)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CODEX_HOME=directory), \
-                patch.object(run.fixtures, "build_fixture", build), \
-                patch.object(run.fixtures, "snapshot_workspace", return_value=snapshot), \
-                patch.object(run.subprocess, "run", fake_agent), redirect_stdout(io.StringIO()):
-            out = Path(directory) / "out"
-            rc = run.main([
-                "--agent", "codex", "--cases", "INTENT-03", "--interleave", "--include-en-pairs", "--out", str(out),
-            ])
-            self.assertEqual(rc, 0)
-            records = json.loads((out / "results.json").read_text(encoding="utf-8"))
-            self.assertEqual([(r["id"], r["group"]) for r in records], [
-                ("INTENT-03", "no-skill"), ("INTENT-03", "with-skill"),
-                ("INTENT-03-EN", "with-skill"), ("INTENT-03-EN", "no-skill"),
-            ])
-            self.assertTrue(all("svnwt" not in name.lower() for name in seen_homes))
-            self.assertTrue(all("fixture_s" in r and "agent_s" in r for r in records))
-            report = (out / "report.md").read_text(encoding="utf-8")
-            self.assertIn("`interleave=True`", report)
-            self.assertIn("| Skill read | CLI invoked |", report)
-
-    def test_snapshot_workspace_captures_managed_exclude_lines(self):
-        with tempfile.TemporaryDirectory() as directory:
-            dest = Path(directory)
-            exclude = dest / "project" / ".svnwt" / "repo" / ".git" / "info" / "exclude"
-            exclude.parent.mkdir(parents=True)
-            exclude.write_text("# [local]\n__pycache__/\n\n# [core]\n.svn/\n", encoding="utf-8")
-            with patch.object(run.fixtures, "git", return_value=b""):
-                snap = run.fixtures.snapshot_workspace(dest)
-            self.assertEqual(snap["managed_exclude_lines"], ["# [local]", "__pycache__/", "", "# [core]", ".svn/"])
+    def test_verifier_rejects_links(self):
+        archive = self.out.with_suffix(".tar")
+        with tarfile.open(archive, "w") as tar:
+            link = tarfile.TarInfo("project/server/file")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../outside"
+            tar.addfile(link)
+        with self.assertRaises(ValueError):
+            verify.restore(archive, self.out)
 
 
 if __name__ == "__main__":

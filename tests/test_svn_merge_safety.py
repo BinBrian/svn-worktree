@@ -12,9 +12,20 @@ except ImportError:
 
 from svnwt import svn as svn_api
 from svnwt.cli import main
-from svnwt.config import Config
+from svnwt.config import Config, Project
 from svnwt.process import CommandResult, Error, git, svn, svn_capture
-from svnwt.project import Project
+from svnwt.delta import FileDelta
+from svnwt.svn_merge import _expected_notifications
+from svnwt.svn_plan import PlannedDelta, plan_groups
+
+
+class PlanContractTests(unittest.TestCase):
+    def test_empty_file_and_absence_are_distinct(self):
+        created = FileDelta("zero", None, b"")
+        deleted = FileDelta("zero", b"", None)
+        self.assertEqual(_expected_notifications(PlannedDelta(created, native=True)), ("added",))
+        self.assertEqual(_expected_notifications(PlannedDelta(deleted, native=True, merge_r1=b"")), ("deleted",))
+        self.assertEqual(_expected_notifications(PlannedDelta(created, native=False)), ())
 
 
 class SvnMergeSafetyTests(SvnwtTestCase):
@@ -30,6 +41,30 @@ class SvnMergeSafetyTests(SvnwtTestCase):
         self.assertTrue(out.getvalue(), log.getvalue())
         return code, json.loads(out.getvalue()), log.getvalue()
 
+    def test_plan_declares_authorized_files_and_only_necessary_parents(self):
+        (self.wt / "folder").mkdir()
+        (self.wt / "folder/empty").write_bytes(b"")
+        (self.wt / "pending").write_bytes(b"same\n")
+        (self.svn_path / "pending").write_bytes(b"same\n")
+        (self.wt / "remove.txt").unlink()
+        git(self.wt, "add", "-A")
+        plans = []
+
+        def inspect(*args, **kwargs):
+            plans.extend(plan_groups(*args, **kwargs))
+            return plans
+
+        before = snapshot(self.svn_path)
+        with patch("svnwt.svn_merge.plan_groups", inspect):
+            code, result, _ = self.transfer("--dry-run", "--force")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].added_dirs, {"folder"})
+        self.assertEqual(plans[0].added_files, {"folder/empty", "pending"})
+        self.assertEqual(plans[0].deleted_files, {"remove.txt"})
+        self.assertEqual(before, snapshot(self.svn_path))
+        self.assertEqual(self.transfer("--force")[0], 0)
+
     def test_warnings_block_other_groups(self):
         (self.wt / "app.txt").write_bytes(b"clean change\n")
         (self.wt / "libs/lib.txt").unlink()
@@ -39,6 +74,42 @@ class SvnMergeSafetyTests(SvnwtTestCase):
         self.assertEqual((code, result["status"]), (1, "rejected"))
         self.assertEqual(result["warnings"][0]["path"], "libs/lib.txt")
         self.assertEqual(snapshot(self.svn_path), before)
+
+    def test_ignored_external_leaf_or_parent_blocks_all_groups(self):
+        (self.wt / "app.txt").write_bytes(b"clean change\n")
+        root = self.svn_path / "libs"
+        svn(root, "propset", "svn:ignore", "blocked*", ".")
+        (root / "blocked.txt").write_bytes(b"private\n")
+        (root / "blocked_dir").mkdir()
+        (self.wt / "libs/blocked.txt").write_bytes(b"new\n")
+        (self.wt / "libs/blocked_dir").mkdir()
+        (self.wt / "libs/blocked_dir/new.txt").write_bytes(b"new\n")
+        git(self.wt, "add", "libs")
+        before = snapshot(self.svn_path), svn_api.wc_status_map(root, no_ignore=True)
+        for path in ["blocked.txt", "blocked_dir/new.txt"]:
+            for flags in [(), ("--dry-run",), ("--force",), ("--dry-run", "--force")]:
+                code, data, _ = self.transfer("--path", "app.txt", "--path", "libs/" + path, *flags)
+                self.assertEqual((code, data["status"]), (1, "rejected"), data)
+                self.assertIn("Ignored SVN path", data["reason"])
+                self.assertEqual((snapshot(self.svn_path), svn_api.wc_status_map(root, no_ignore=True)), before)
+
+    def test_file_becoming_directory_after_planning_cannot_be_force_deleted(self):
+        from svnwt.svn_merge import _execute_forced_action
+        (self.wt / "remove.txt").unlink()
+        target = self.svn_path / "remove.txt"
+        target.write_bytes(b"local edit\n")
+
+        def change_type(*args):
+            target.unlink()
+            target.mkdir()
+            (target / "sibling").write_bytes(b"keep\n")
+            return _execute_forced_action(*args)
+
+        with patch("svnwt.svn_merge._execute_forced_action", side_effect=change_type):
+            code, result, _ = self.transfer("--force")
+        self.assertEqual((code, result["status"], result["forced"]), (1, "incomplete", []))
+        self.assertIn("regular SVN target file", result["reason"])
+        self.assertEqual((target / "sibling").read_bytes(), b"keep\n")
 
     def test_missing_directory_is_not_a_file_deletion(self):
         (self.wt / "remove.txt").unlink()
@@ -252,7 +323,7 @@ class SvnMergeSafetyTests(SvnwtTestCase):
         for flags in [("--dry-run", "--force"), ("--force",)]:
             code, result, _ = self.transfer(*flags)
             self.assertEqual((code, result["status"]), (1, "rejected"))
-            self.assertIn("obs/sub", result["reason"])
+            self.assertIn("target directory: obs", result["reason"])
             self.assertEqual(svn_api.wc_status_map(self.svn_path), status)
 
     def test_equal_target_cannot_change_despite_update_notification(self):
@@ -295,7 +366,7 @@ class SvnMergeSafetyTests(SvnwtTestCase):
             code, result, _ = self.transfer(*flags)
             self.assertEqual((code, result["status"]), (1, "rejected"))
             self.assertNotIn("warnings", result)
-            self.assertIn("data.tmp", result["reason"])
+            self.assertIn("target directory: obstacle", result["reason"])
             self.assertEqual(snapshot(self.svn_path), before)
 
     def test_preview_preparation_interrupt_and_cleanup_error_keep_both_causes(self):
@@ -314,6 +385,13 @@ class SvnMergeSafetyTests(SvnwtTestCase):
                 self.assertEqual(result["groups"][0]["status"], "incomplete")
                 self.assertIn("cleanup failed", result["reason"])
                 self.assertIn("Interrupted" if code == 130 else "preparation failed", result["reason"])
+
+        with patch("svnwt.svn_merge._build_delta_repo", side_effect=Error("preparation failed")), \
+                patch("svnwt.svn_merge.rmtree_readonly", side_effect=fail_after_cleanup):
+            rc, result, _ = self.transfer()
+            self.assertEqual((rc, result["status"]), (1, "rejected"))
+            self.assertIn("preparation failed", result["reason"])
+            self.assertIn("cleanup failed", result["reason"])
 
 
 class LongMergePathTests(SvnwtTestCase):

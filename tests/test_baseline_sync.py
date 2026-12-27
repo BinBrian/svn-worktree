@@ -6,10 +6,16 @@ import sys
 import unittest
 from unittest.mock import patch as mock_patch
 
-from svnwt.config import Config, STATE_SCHEMA, _resolve_abs
-from svnwt.patch import extract, merge
+from svnwt import svn as svn_api
+from svnwt.worktree import effective_base
+from svnwt.maintenance import doctor, initialize
+from svnwt.baseline import sync
+from svnwt.locks import project_lock
+from svnwt.state import STATE_SCHEMA, config_from_state, open_project, read_state
+from svnwt.config import Config, Project, resolve_abs
+from svnwt.patch import extract
+from svnwt.exchange import merge
 from svnwt.process import Error, git, run, svn
-from svnwt.project import Project
 
 try:
     from tests.support import SvnwtTestCase
@@ -32,20 +38,20 @@ class BaselineSyncTests(SvnwtTestCase):
             {"schema": STATE_SCHEMA, "svn": {"url": self.url, "repository_uuid": self.repo_uuid, "path": "checkout"}, "worktrees_dir": str(self.project_root / "wts")},
         ):
             with self.assertRaises(Error):
-                Config.from_state(self.project_root, bad_state)
+                config_from_state(self.project_root, bad_state)
         bad_meta = self.project_root / ".svnwt"
         bad_meta.mkdir()
         state_file = bad_meta / "state.json"
         state_file.write_text("{invalid json", encoding="utf-8")
         with self.assertRaisesRegex(Error, "Invalid state file"):
-            Project.open(self.project_root)
+            open_project(self.project_root)
         for const in ("NaN", "Infinity", "-Infinity"):
             state_file.write_text(
                 f'{{"schema": {STATE_SCHEMA}, "svn": {{"url": "{self.url}", "repository_uuid": "{self.repo_uuid}", "path": "checkout"}}, "worktrees_dir": "worktrees", "extra": {const}}}',
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(Error, "Invalid JSON constant"):
-                Project.open(self.project_root)
+                open_project(self.project_root)
         state_file.unlink()
         bad_meta.rmdir()
         for bad_url in ("", "http:relative/trunk", "https://bad host/trunk"):
@@ -55,7 +61,7 @@ class BaselineSyncTests(SvnwtTestCase):
             Config.build(self.project_root, "svn+ssh://alice@svn.example.com/repo/trunk/", self.repo_uuid, "checkout").url,
             "svn+ssh://alice@svn.example.com/repo/trunk",
         )
-        self.assertTrue(_resolve_abs("nonexistent-relative-project").is_absolute())
+        self.assertTrue(resolve_abs("nonexistent-relative-project").is_absolute())
         if os.name == "nt":
             target_dir = self.project_root / "real_target"
             target_dir.mkdir()
@@ -79,7 +85,7 @@ class BaselineSyncTests(SvnwtTestCase):
                     with self.assertRaisesRegex(Error, "Links are unsupported"):
                         Config.build(self.project_root, self.url, self.repo_uuid, "real_target", worktrees=str(junction_ws))
                     with self.assertRaisesRegex(Error, "must not be a link"):
-                        Project.open(self.project_root)
+                        open_project(self.project_root)
                 junction_meta.rmdir()
                 junction_ws.rmdir()
             else:
@@ -93,7 +99,7 @@ class BaselineSyncTests(SvnwtTestCase):
                 run(["cmd", "/c", "mklink", "/J", str(junction_meta), str(target_dir)])
                 try:
                     with self.assertRaisesRegex(Error, "must not be a link"):
-                        Project.open(self.project_root)
+                        open_project(self.project_root)
                 finally:
                     os.rmdir(junction_meta)
         else:
@@ -129,7 +135,7 @@ class BaselineSyncTests(SvnwtTestCase):
                 encoding="utf-8",
             )
             os.symlink(real_sub, other_dir / "link")
-            loaded = Project.open(Config.discover_root(other_dir / "link"))
+            loaded, _ = open_project(Config.discover_root(other_dir / "link"))
             self.assertEqual(loaded.config.svn_path.name, "real-wc")
 
     def test_baseline_external_manifest_and_existing_svn_wc_are_independent(self):
@@ -137,7 +143,7 @@ class BaselineSyncTests(SvnwtTestCase):
         svn(self.root, "checkout", self.url, str(svn_dir))
         (svn_dir / "app.txt").write_bytes(b"local work must survive\n")
         if os.name == "nt":
-            with self.project.lock(create_meta=True):
+            with project_lock(self.project, create_meta=True):
                 self.assertFalse(bool(os.stat(self.project.meta).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN))
         wt = self.initialize()
         self.assertEqual((wt / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
@@ -151,11 +157,11 @@ class BaselineSyncTests(SvnwtTestCase):
             self.assertTrue(bool(os.stat(self.project.meta).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN))
         tracked = git(self.project.repo, "ls-files", "-z").decode().split("\0")
         self.assertFalse(any(".svn" in Path(path).parts or ".git" in Path(path).parts for path in tracked))
-        state = self.project.state()
+        state = read_state(self.project).payload()
         self.assertEqual(state["schema"], STATE_SCHEMA)
         self.assertEqual(state["svn"], {"path": "checkout", "url": self.url, "repository_uuid": self.repo_uuid})
         self.assertEqual(state["worktrees_dir"], "worktrees")
-        reopened = Project.open(self.project_root)
+        reopened, _ = open_project(self.project_root)
         self.assertEqual(reopened.config, self.project.config)
         commit = state["baseline"]
         manifest = json.loads((self.project.meta / "baselines" / (commit + ".json")).read_text())
@@ -164,12 +170,12 @@ class BaselineSyncTests(SvnwtTestCase):
         self.assertFalse(sources["libs"]["external"]["revision_fixed"])
         self.assertTrue(sources["fixed"]["external"]["revision_fixed"])
         self.assertNotEqual(sources["."]["repository_uuid"], sources["libs"]["repository_uuid"])
-        self.assertEqual(self.project.initialize(), commit)
+        self.assertEqual(initialize(self.project), commit)
 
     def test_init_requires_existing_svn_wc_and_guards_uuid_and_switch(self):
         # Missing native SVN working copy must fail instead of checking out automatically.
         with self.assertRaisesRegex(Error, "Not an SVN working copy root"):
-            self.project.initialize()
+            initialize(self.project)
         self.assertFalse(self.svn_path.exists())
         self.assertFalse(self.project.meta.exists())
 
@@ -182,24 +188,29 @@ class BaselineSyncTests(SvnwtTestCase):
         (other_seed / "app.txt").write_bytes(b"other branch only\n")
         svn(other_seed, "commit", "-m", "edit other branch")
         svn(self.svn_path, "switch", other_branch)
-        synced = self.project.sync()
+        before = read_state(self.project).baseline
+        original = (self.project.meta / "baselines" / (before + ".json")).read_bytes()
+        synced = sync(self.project)
+        self.assertEqual(before, synced)
+        self.assertEqual((self.project.meta / "baselines" / (synced + ".json")).read_bytes(), original)
         manifest = json.loads((self.project.meta / "baselines" / (synced + ".json")).read_text())
         root_source = next(entry for entry in manifest["sources"] if entry["path"] == ".")
         self.assertEqual(root_source["url"], self.url)
         self.assertEqual(root_source["repository_uuid"], self.repo_uuid)
-        self.assertEqual(root_source["revision"], 4)
+        self.assertEqual(root_source["revision"], 2)
+        self.assertEqual(svn_api.info(self.project.repo)["revision"], 4)
         self.assertEqual((self.project.repo / "app.txt").read_bytes(), b"first\nsecond\nthird\n")
-        self.assertEqual(self.project.sync(), synced)
+        self.assertEqual(sync(self.project), synced)
         with self.assertRaisesRegex(Error, "SVN working copy URL differs"):
-            self.project.doctor(full=False)
+            doctor(self.project, full=False)
 
         # Replacing native WC with a different repository UUID must be rejected by doctor and merge->svn.
         svn(self.svn_path, "switch", self.url)
         (wt / "app.txt").write_bytes(b"wt edit\n")
         fake_info = {"url": self.url, "repository_uuid": "00000000-0000-0000-0000-000000000000", "revision": 1}
-        with mock_patch("svnwt.project.svn_api.wc_root_info", return_value=fake_info):
+        with mock_patch("svnwt.baseline.svn_api.wc_root_info", return_value=fake_info):
             with self.assertRaisesRegex(Error, "repository UUID differs"):
-                self.project.doctor(full=False)
+                doctor(self.project, full=False)
             with self.assertRaisesRegex(Error, "repository UUID differs"):
                 merge(self.project, "a", "svn", dry_run=True)
 
@@ -228,9 +239,9 @@ class BaselineSyncTests(SvnwtTestCase):
     def test_init_rechecks_checked_out_source_before_recording_baseline(self):
         self.checkout_svn()
         wrong_source = {"path": ".", "url": self.url, "repository_uuid": "other", "revision": 2}
-        with mock_patch("svnwt.project.svn_api.manifest", return_value=[wrong_source]):
+        with mock_patch("svnwt.baseline.svn_api.manifest", return_value=[wrong_source]):
             with self.assertRaisesRegex(Error, "SVN source identity differs"):
-                self.project.initialize()
+                initialize(self.project)
         self.assertFalse(self.project.state_file.exists())
         self.assertFalse((self.project.meta / "baselines").exists())
         self.assertEqual(git(self.project.repo, "ls-files"), b"")
@@ -239,9 +250,9 @@ class BaselineSyncTests(SvnwtTestCase):
 
     def test_unchanged_sync_does_not_checkout_or_create_commit(self):
         self.initialize()
-        before = self.project.state()["baseline"]
-        with mock_patch("svnwt.project.svn", wraps=svn) as commands:
-            actual = self.project.sync()
+        before = read_state(self.project).baseline
+        with mock_patch("svnwt.baseline.svn", wraps=svn) as commands:
+            actual = sync(self.project)
         checkouts = [call.args for call in commands.call_args_list if "checkout" in call.args]
         self.assertEqual(checkouts, [], "Unchanged sync downloads a full checkout again")
         self.assertEqual(actual, before)
@@ -252,9 +263,9 @@ class BaselineSyncTests(SvnwtTestCase):
         original_time = untouched.stat().st_mtime_ns
         (self.seed / "app.txt").write_bytes(b"incremental update\n")
         svn(self.seed, "commit", "-m", "changed source")
-        with mock_patch("svnwt.project.svn", wraps=svn) as commands, \
+        with mock_patch("svnwt.baseline.svn", wraps=svn) as commands, \
                 mock_patch.object(Path, "read_bytes", side_effect=AssertionError("Incremental sync reads code files in Python")):
-            self.project.sync()
+            sync(self.project)
         self.assertFalse(any("checkout" in call.args for call in commands.call_args_list))
         self.assertTrue(any("update" in call.args for call in commands.call_args_list))
         self.assertTrue(any(str(self.project.repo) + "@" in call.args for call in commands.call_args_list))
@@ -267,10 +278,10 @@ class BaselineSyncTests(SvnwtTestCase):
         (source / "app.txt").write_bytes(b"must not become baseline\n")
         (self.seed / "app.txt").write_bytes(b"remote update\n")
         svn(self.seed, "commit", "-m", "remote")
-        before = self.project.state()["baseline"]
+        before = read_state(self.project).baseline
         with self.assertRaisesRegex(Error, "Internal repository was modified"):
-            self.project.sync()
-        self.assertEqual(self.project.state()["baseline"], before)
+            sync(self.project)
+        self.assertEqual(read_state(self.project).baseline, before)
         self.assertEqual((self.project.repo / "app.txt").read_bytes(), b"must not become baseline\n")
         self.assertEqual(git(self.project.repo, "show", "HEAD:app.txt"), b"first\nsecond\nthird\n")
 
@@ -292,18 +303,36 @@ class BaselineSyncTests(SvnwtTestCase):
         svn(self.seed, "add", "old-dir", "app.txt", "new-dir")
         svn(self.seed, "commit", "-m", "tree changes")
         with mock_patch.object(Path, "read_bytes", side_effect=AssertionError("Tree update reads code files in Python")):
-            self.project.sync()
+            sync(self.project)
         self.assertEqual(git(self.project.repo, "show", "HEAD:old-dir"), b"directory became a file\n")
         self.assertEqual(git(self.project.repo, "show", "HEAD:app.txt/child.txt"), b"file became a directory\n")
         self.assertEqual(git(self.project.repo, "show", "HEAD:new-dir/nested/binary.dat"), b"\0baseline binary\1")
         self.assertFalse((self.project.repo / "remove.txt").exists())
+
+    def test_file_mode_alone_changes_the_snapshot(self):
+        self.initialize()
+        original = read_state(self.project).baseline
+
+        def stage_mode(repo, *args, **kwargs):
+            output = git(repo, *args, **kwargs)
+            # Windows checkouts do not expose SVN executable bits. Set the real Git index mode.
+            if args[0] == "add":
+                git(repo, "update-index", "--chmod=+x", "app.txt")
+            return output
+
+        with mock_patch("svnwt.baseline.git", side_effect=stage_mode):
+            current = sync(self.project)
+        self.assertNotEqual(current, original)
+        self.assertTrue(git(self.project.repo, "ls-tree", current, "--", "app.txt").startswith(b"100755"))
+        self.assertEqual(git(self.project.repo, "show", current + ":app.txt"),
+                         git(self.project.repo, "show", original + ":app.txt"))
 
     def test_property_only_change_copies_svn_translated_file(self):
         self.initialize()
         svn(self.seed, "propset", "svn:eol-style", "CRLF", "app.txt")
         svn(self.seed, "commit", "-m", "change checkout line endings")
         with mock_patch.object(Path, "read_bytes", side_effect=AssertionError("Property update reads code files in Python")):
-            self.project.sync()
+            sync(self.project)
         self.assertEqual((self.project.repo / "app.txt").read_bytes(), b"first\r\nsecond\r\nthird\r\n")
 
     def test_external_floating_fixed_peg_and_multilevel_sync(self):
@@ -317,7 +346,7 @@ class BaselineSyncTests(SvnwtTestCase):
         svn(self.seed, "propset", "--", "svn:externals", definitions, ".")
         svn(self.seed, "commit", "-m", "peg and multilevel externals")
         wt = self.initialize()
-        commit1 = self.project.state()["baseline"]
+        commit1 = read_state(self.project).baseline
         manifest1 = json.loads((self.project.meta / "baselines" / (commit1 + ".json")).read_text())
         sources1 = {entry["path"]: entry for entry in manifest1["sources"]}
         self.assertEqual(set(sources1), {".", "libs", "fixed", "pinned", "third_party/nested_lib"})
@@ -329,7 +358,7 @@ class BaselineSyncTests(SvnwtTestCase):
         (seed / "lib.txt").write_bytes(b"lib v2\n")
         svn(seed, "commit", "-m", "new external version")
         with mock_patch.object(Path, "read_bytes", side_effect=AssertionError("Sync reads code files in Python")):
-            commit2 = self.project.sync()
+            commit2 = sync(self.project)
         manifest2 = json.loads((self.project.meta / "baselines" / (commit2 + ".json")).read_text())
         revs = {entry["path"]: entry["revision"] for entry in manifest2["sources"]}
         self.assertEqual(revs["libs"], 3)
@@ -337,7 +366,7 @@ class BaselineSyncTests(SvnwtTestCase):
         self.assertEqual(revs["fixed"], 2)
         self.assertEqual(revs["pinned"], 2)
         # Re-syncing without further changes must NOT create empty commits for @2 peg external.
-        commit3 = self.project.sync()
+        commit3 = sync(self.project)
         self.assertEqual(commit3, commit2)
         self.assertEqual((wt / "libs" / "lib.txt").read_bytes(), b"lib v1\n")
         self.assertEqual((self.project.repo / "libs" / "lib.txt").read_bytes(), b"lib v2\n")
@@ -352,8 +381,32 @@ class BaselineSyncTests(SvnwtTestCase):
             svn(self.seed, "propset", "--", "svn:externals", definitions, ".")
             svn(self.seed, "commit", "-m", "change pinned external")
             with mock_patch.object(Path, "read_bytes", side_effect=AssertionError("External update reads code files in Python")):
-                self.project.sync()
+                sync(self.project)
             self.assertEqual((self.project.repo / "fixed" / "lib.txt").read_bytes(), expected)
+
+    def test_floating_revision_only_reuses_original_manifest_but_pins_change_identity(self):
+        wt = self.initialize()
+        original = read_state(self.project).baseline
+        manifest = self.project.meta / "baselines" / (original + ".json")
+        before = manifest.read_bytes()
+        svn(self.root, "mkdir", (self.root / "external").as_uri() + "/unrelated", "-m", "unrelated")
+        self.assertEqual(sync(self.project), original)
+        self.assertEqual(svn_api.info(self.project.repo / "libs")["revision"], 3)
+        self.assertEqual(manifest.read_bytes(), before)
+        (wt / "app.txt").write_bytes(b"transferable\n")
+        self.assertEqual(merge(self.project, "a", "svn", dry_run=True)["files"], ["app.txt"])
+        previous = original
+        for revision in [3, 2]:
+            defs = f"{self.external_url} libs\n-r {revision} {self.external_url} fixed\n"
+            svn(self.seed, "propset", "svn:externals", defs, ".")
+            svn(self.seed, "commit", "-m", "change only the pin")
+            current = sync(self.project)
+            self.assertNotEqual(current, previous)
+            self.assertEqual(git(self.project.repo, "rev-parse", current + "^{tree}"),
+                             git(self.project.repo, "rev-parse", original + "^{tree}"))
+            previous = current
+        with self.assertRaisesRegex(Error, "behind current baseline"):
+            merge(self.project, "a", "svn", dry_run=True)
 
     def test_changed_external_url_updates_shared_working_tree(self):
         self.initialize()
@@ -363,7 +416,7 @@ class BaselineSyncTests(SvnwtTestCase):
         svn(self.seed, "propset", "svn:externals", definitions, ".")
         svn(self.seed, "commit", "-m", "repoint external")
         with mock_patch.object(Path, "read_bytes", side_effect=AssertionError("Repointing external reads code files in Python")):
-            commit = self.project.sync()
+            commit = sync(self.project)
         manifest = json.loads((self.project.meta / "baselines" / (commit + ".json")).read_text())
         lib_entry = next(entry for entry in manifest["sources"] if entry["path"] == "libs")
         self.assertTrue(lib_entry["url"].endswith("/other"))
@@ -380,16 +433,15 @@ class BaselineSyncTests(SvnwtTestCase):
         self.assertEqual(status["svn"], [])
 
     def test_doctor_and_effective_base_reject_corrupted_or_missing_baseline_manifests(self):
-        from svnwt.patch import extract
         wt = self.initialize()
         (self.seed / "app.txt").write_bytes(b"second baseline\n")
         svn(self.seed, "commit", "-m", "second baseline")
-        middle = self.project.sync()
+        middle = sync(self.project)
         git(wt, "merge", "--ff-only", middle)
         (self.seed / "remove.txt").write_bytes(b"third baseline\n")
         svn(self.seed, "commit", "-m", "third baseline")
-        latest = self.project.sync()
-        self.assertEqual(self.project.effective_base("a"), middle)
+        latest = sync(self.project)
+        self.assertEqual(effective_base(self.project, "a", read_state(self.project)), middle)
         self.assertEqual(extract(self.project, "a"), b"")
 
         # Corrupted latest manifest must fail doctor(full=True), doctor(full=False), and sync().
@@ -407,20 +459,20 @@ class BaselineSyncTests(SvnwtTestCase):
         ):
             latest_file.write_text(bad_content, encoding="utf-8")
             with self.assertRaisesRegex(Error, "Invalid baseline manifest"):
-                self.project.doctor(full=False)
+                doctor(self.project, full=False)
             with self.assertRaisesRegex(Error, "Invalid baseline manifest"):
-                self.project.doctor(full=True)
+                doctor(self.project, full=True)
             with self.assertRaisesRegex(Error, "Invalid baseline manifest"):
-                self.project.sync()
+                sync(self.project)
         latest_file.write_bytes(saved_latest)
-        self.assertTrue(self.project.doctor(full=True)["ok"])
+        self.assertTrue(doctor(self.project, full=True)["ok"])
 
         # Missing intermediate baseline manifest along first-parent chain must fail doctor() AND effective_base()/diff.
         middle_file = self.project.meta / "baselines" / (middle + ".json")
         saved_middle = middle_file.read_bytes()
         middle_file.unlink()
         with self.assertRaisesRegex(Error, "Missing baseline manifest"):
-            self.project.doctor(full=True)
+            doctor(self.project, full=True)
         with self.assertRaisesRegex(Error, "--base"):
             extract(self.project, "a")
         middle_file.write_bytes(saved_middle)

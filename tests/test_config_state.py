@@ -6,16 +6,23 @@ import unittest
 from unittest.mock import patch as mock_patch
 import xml.etree.ElementTree as ET
 
-from svnwt.cli import _init_project, execute, parser
-from svnwt.config import Config, STATE_SCHEMA, _resolve_abs, project_path, workspace_paths
-from svnwt import patch as patch_api
+from svnwt.maintenance import initialize
+from svnwt.baseline import sync
+from svnwt.state import STATE_SCHEMA, open_project, read_state, write_state
+from svnwt.cli import execute, parser
+from svnwt.maintenance import prepare_project
+from svnwt.config import Config, Project, resolve_abs, project_path, workspace_paths
+from svnwt.baseline import check_svn_identity
 from svnwt.process import Error
-from svnwt.project import Project
 from svnwt import svn as svn_api
 
 FAKE_URL = "https://svn.example.com/project/trunk"
 FAKE_UUID = "11111111-2222-3333-4444-555555555555"
 FAKE_BASELINE = "a" * 40
+
+
+def _prepare_args(args):
+    return prepare_project(Path(args.project), args.svn_path, args.worktrees)
 
 
 def _write_state(root, *, svn_path="my-project", worktrees_dir="worktrees", schema=STATE_SCHEMA):
@@ -38,7 +45,7 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="svnwt-unit-")
         self.addCleanup(self.temp.cleanup)
-        self.root = _resolve_abs(self.temp.name)
+        self.root = resolve_abs(self.temp.name)
         self.project_root = self.root / "project"
         self.project_root.mkdir()
 
@@ -88,14 +95,14 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
                         workspace_paths(self.project_root, long_wc.name, short_name + "/nested")
 
         with self.assertRaisesRegex(Error, "not initialized"):
-            Project.open(self.project_root)
+            open_project(self.project_root)
         self.assertFalse((self.project_root / ".svnwt").exists())
         (self.project_root / ".svnwt" / "repo").mkdir(parents=True)
         with self.assertRaisesRegex(Error, "Incomplete initialization"):
-            Project.open(self.project_root)
+            open_project(self.project_root)
         _write_state(self.project_root, schema=3)
         with self.assertRaisesRegex(Error, r"Unsupported or corrupted state schema.*preserve \.svnwt.*matching svnwt version") as cm:
-            Project.open(self.project_root)
+            open_project(self.project_root)
         self.assertNotIn("reinitialize", str(cm.exception).lower())
 
         _write_state(self.project_root)
@@ -107,14 +114,14 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
         (sub / ".svnwt" / "locks").mkdir(parents=True)
         self.assertEqual(Config.discover_root(sub), sub)
         with self.assertRaisesRegex(Error, "not initialized"):
-            Project.open(sub)
+            open_project(sub)
         # state.json symlink (including dangling) is rejected (M3).
         state_file = self.project_root / ".svnwt" / "state.json"
         with mock_patch("svnwt.config.is_link", side_effect=lambda p: Path(p) == state_file):
             with self.assertRaisesRegex(Error, "Invalid state file"):
-                Project.open(self.project_root)
+                open_project(self.project_root)
             with self.assertRaisesRegex(Error, "Invalid state file"):
-                _init_project(parser().parse_args(["-C", str(self.project_root), "init"]))
+                _prepare_args(parser().parse_args(["-C", str(self.project_root), "init"]))
         if os.name == "nt":
             jdir = self.project_root / "junction_ws"
             jdir.mkdir()
@@ -125,19 +132,36 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
                     with self.assertRaisesRegex(Error, "Links are unsupported"):
                         project_path(self.project_root, raw)
 
+    def test_schema_four_is_refused_without_migration_or_reinitialization(self):
+        _write_state(self.project_root, schema=4)
+        meta = self.project_root / ".svnwt"
+        file = meta / "state.json"
+        data = json.loads(file.read_text(encoding="utf-8"))
+        data["worktrees"] = {"a": {"base": FAKE_BASELINE, "branch": "svnwt/a", "path": "worktrees/a"}}
+        file.write_text(json.dumps(data), encoding="utf-8")
+        history = meta / "repo" / ".git" / "HEAD"
+        history.parent.mkdir(parents=True)
+        history.write_bytes(b"ref: refs/heads/main\n")
+        before = file.read_bytes(), history.read_bytes()
+        for command in ("init", "status", "sync", "doctor"):
+            with self.assertRaisesRegex(Error, "expected schema 5.*preserve"):
+                execute(parser().parse_args(["-C", str(self.project_root), command]))
+            self.assertEqual((file.read_bytes(), history.read_bytes()), before)
+            self.assertFalse((meta / "locks").exists())
+
     def test_invalid_worktree_records_are_rejected_before_git_or_locks(self):
         _write_state(self.project_root, worktrees_dir="custom/trees")
-        project = Project.open(self.project_root)
-        state = project.state()
-        valid = {"path": "custom/trees/a", "branch": "svnwt/a", "base": FAKE_BASELINE}
+        project, _ = open_project(self.project_root)
+        state = read_state(project).payload()
+        valid = {"base": FAKE_BASELINE}
         for name, entry, error in (
             ("svn", valid, "entry"),
             ("../a", valid, "entry"),
             ("a", None, "entry"),
-            ("a", {}, "path"),
-            ("a", dict(valid, path="my-project"), "path"),
-            ("a", dict(valid, path="custom/trees/b"), "path"),
-            ("a", dict(valid, branch="svnwt/b"), "branch"),
+            ("a", {}, "base"),
+            ("a", dict(valid, path="custom/trees/a"), "only base"),
+            ("a", dict(valid, branch="svnwt/a"), "only base"),
+            ("a", dict(valid, base="f" * 64), "base"),
             ("a", dict(valid, base=None), "base"),
             ("a", dict(valid, base="HEAD"), "base"),
         ):
@@ -147,25 +171,26 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
                 with self.assertRaisesRegex(Error, "Invalid state file: .*" + error):
                     execute(parser().parse_args(["-C", str(self.project_root), "doctor"]))
                 with self.assertRaisesRegex(Error, "Invalid state file"):
-                    project.state()
+                    read_state(project)
                 self.assertFalse(project.locks_dir.exists())
 
     @unittest.skipIf(os.name == "nt", "Creating symlinks requires privileges on Windows")
     def test_state_link_inserted_after_open_is_rejected_on_read_and_write(self):
         _write_state(self.project_root)
-        project = Project.open(self.project_root)
-        state = project.state()
+        project, _ = open_project(self.project_root)
+        state = read_state(project)
         outside = self.root / "outside.json"
-        project.state_file.rename(outside)
-        project.state_file.symlink_to(outside)
+        state_file = project.state_file
+        state_file.rename(outside)
+        state_file.symlink_to(outside)
         for dangling in (False, True):
             if dangling:
                 outside.unlink()
             with self.assertRaisesRegex(Error, "Invalid state file"):
-                project.state()
+                read_state(project)
             with self.assertRaisesRegex(Error, "Invalid state file"):
-                project.store(state)
-            self.assertTrue(project.state_file.is_symlink())
+                write_state(project, state)
+            self.assertTrue(state_file.is_symlink())
 
     def test_cli_init_guards_idempotency_and_output(self):
         for argv, pattern in (
@@ -173,7 +198,7 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
             (["-C", str(self.project_root), "init", "missing"], "Not an existing SVN working copy root"),
         ):
             with self.assertRaisesRegex(Error, pattern):
-                _init_project(parser().parse_args(argv))
+                _prepare_args(parser().parse_args(argv))
         self.assertFalse((self.project_root / ".svnwt").exists())
 
         wc = self.project_root / "my-project"
@@ -181,7 +206,7 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
         sub = wc / "sub"
         sub.mkdir()
         with self.assertRaisesRegex(Error, "Not an SVN working copy root"):
-            _init_project(parser().parse_args(["-C", str(self.project_root), "init", "my-project/sub"]))
+            _prepare_args(parser().parse_args(["-C", str(self.project_root), "init", "my-project/sub"]))
         # Subdir with stray .svn/ whose SVN wcroot-abspath points to parent WC is rejected (H2).
         (sub / ".svn").mkdir()
         parent_wc_xml = ET.fromstring(
@@ -191,7 +216,7 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
         )
         with mock_patch("svnwt.svn.xml", return_value=parent_wc_xml):
             with self.assertRaisesRegex(Error, "Not an SVN working copy root"):
-                _init_project(parser().parse_args(["-C", str(self.project_root), "init", "my-project/sub"]))
+                _prepare_args(parser().parse_args(["-C", str(self.project_root), "init", "my-project/sub"]))
         self.assertFalse((self.project_root / ".svnwt").exists())
         # Real WC root passes wc_root_info when wcroot-abspath matches the target directory.
         root_wc_xml = ET.fromstring(
@@ -202,12 +227,12 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
         with mock_patch("svnwt.svn.xml", return_value=root_wc_xml):
             self.assertEqual(svn_api.wc_root_info(wc), {"url": FAKE_URL, "repository_uuid": FAKE_UUID, "revision": 5})
         with self.assertRaisesRegex(Error, "Cannot initialize inside an SVN working copy"):
-            _init_project(parser().parse_args(["-C", str(sub), "init", "x"]))
+            _prepare_args(parser().parse_args(["-C", str(sub), "init", "x"]))
 
         fake_info = {"url": FAKE_URL + "/", "repository_uuid": FAKE_UUID, "revision": 5}
         args = parser().parse_args(["-C", str(self.project_root), "init", str(wc), "--worktrees", "wts"])
-        with mock_patch("svnwt.cli.svn_api.wc_root_info", return_value=fake_info), \
-                mock_patch.object(Project, "initialize", return_value=FAKE_BASELINE):
+        with mock_patch("svnwt.maintenance.svn_api.wc_root_info", return_value=fake_info), \
+                mock_patch("svnwt.cli.initialize", return_value=FAKE_BASELINE):
             out = execute(args)
         self.assertEqual(out, {
             "baseline": FAKE_BASELINE,
@@ -221,15 +246,15 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
             ["-C", str(self.project_root), "init", "my-project"],
             ["-C", str(self.project_root), "init", str(wc), "--worktrees", "wts"],
         ):
-            self.assertFalse(_init_project(parser().parse_args(ok_argv))[1])
+            self.assertEqual(_prepare_args(parser().parse_args(ok_argv)).config.worktrees_rel, "wts")
         for bad_argv in (
             ["-C", str(self.project_root), "init", "other"],
             ["-C", str(self.project_root), "init", "--worktrees", "other"],
         ):
             with self.assertRaisesRegex(Error, "already initialized"):
-                _init_project(parser().parse_args(bad_argv))
+                _prepare_args(parser().parse_args(bad_argv))
         with self.assertRaisesRegex(Error, "Already inside svnwt project"):
-            _init_project(parser().parse_args(["-C", str(sub), "init"]))
+            _prepare_args(parser().parse_args(["-C", str(sub), "init"]))
 
     def test_initialize_sync_and_patch_target_identity_with_real_git(self):
         wc = self.project_root / "my-project"
@@ -250,20 +275,20 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
                 (target / "app.txt").write_bytes(b"hello\n")
             return b""
 
-        with mock_patch("svnwt.project.svn_api.wc_root_info", return_value=fake_info), \
-                mock_patch("svnwt.project.svn_api.xml", return_value=remote_xml) as mock_xml, \
-                mock_patch("svnwt.project.svn_api.manifest", return_value=fake_manifest), \
-                mock_patch("svnwt.project.svn_api.assert_clean"), \
-                mock_patch("svnwt.project.svn", side_effect=fake_svn):
-            commit = project.initialize()
+        with mock_patch("svnwt.baseline.svn_api.wc_root_info", return_value=fake_info), \
+                mock_patch("svnwt.baseline.svn_api.xml", return_value=remote_xml) as mock_xml, \
+                mock_patch("svnwt.baseline.svn_api.manifest", return_value=fake_manifest), \
+                mock_patch("svnwt.baseline.svn_api.assert_clean"), \
+                mock_patch("svnwt.baseline.svn", side_effect=fake_svn):
+            commit = initialize(project)
             # Remote svn info must append trailing '@' so URLs containing '@' work (M2).
             self.assertEqual(mock_xml.call_args.args[1:], ("info", at_url + "@"))
-            reopened = Project.open(self.project_root)
+            reopened, _ = open_project(self.project_root)
             self.assertEqual(reopened.config, project.config)
-            self.assertEqual(reopened.initialize(), commit)
+            self.assertEqual(initialize(reopened), commit)
             with self.assertRaisesRegex(Error, "configuration differs"):
-                Project(Config.build(self.project_root, at_url, FAKE_UUID, "my-project", "worktrees")).initialize()
-            patch_api._check_target(reopened, "svn", wc)
+                initialize(Project(Config.build(self.project_root, at_url, FAKE_UUID, "my-project", "worktrees")))
+            check_svn_identity(reopened, wc)
 
         switched = {"url": "https://svn.example.com/project/branches/other", "repository_uuid": FAKE_UUID, "revision": 12}
         wrong_uuid = {"url": at_url, "repository_uuid": "99999999-9999-9999-9999-999999999999", "revision": 12}
@@ -271,20 +296,20 @@ class ConfigStateAndCliInitTests(unittest.TestCase):
             f'<info><entry revision="13"><url>{at_url}</url>'
             f'<repository><uuid>{wrong_uuid["repository_uuid"]}</uuid></repository></entry></info>'
         )
-        with mock_patch("svnwt.project.svn_api.assert_clean"), mock_patch("svnwt.project.svn_api.xml", return_value=bad_remote):
+        with mock_patch("svnwt.baseline.svn_api.assert_clean"), mock_patch("svnwt.baseline.svn_api.xml", return_value=bad_remote):
             with self.assertRaisesRegex(Error, "Remote SVN source identity differs"):
-                reopened.sync()
-        with mock_patch("svnwt.project.svn_api.assert_clean"), \
-                mock_patch("svnwt.project.svn_api.xml", return_value=remote_xml), \
-                mock_patch("svnwt.project.svn_api.info", return_value=switched):
+                sync(reopened)
+        with mock_patch("svnwt.baseline.svn_api.assert_clean"), \
+                mock_patch("svnwt.baseline.svn_api.xml", return_value=remote_xml), \
+                mock_patch("svnwt.baseline.svn_api.info", return_value=switched):
             with self.assertRaisesRegex(Error, "belongs to a different source"):
-                reopened.sync()
-        with mock_patch("svnwt.project.svn_api.wc_root_info", return_value=switched):
+                sync(reopened)
+        with mock_patch("svnwt.baseline.svn_api.wc_root_info", return_value=switched):
             with self.assertRaisesRegex(Error, "SVN working copy URL differs"):
-                patch_api._check_target(reopened, "svn", wc)
-        with mock_patch("svnwt.project.svn_api.wc_root_info", return_value=wrong_uuid):
+                check_svn_identity(reopened, wc)
+        with mock_patch("svnwt.baseline.svn_api.wc_root_info", return_value=wrong_uuid):
             with self.assertRaisesRegex(Error, "repository UUID differs"):
-                patch_api._check_target(reopened, "svn", wc)
+                check_svn_identity(reopened, wc)
 
 
 if __name__ == "__main__":

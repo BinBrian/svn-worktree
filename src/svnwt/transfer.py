@@ -1,23 +1,8 @@
 """Shared transfer data and result policy. No native commands run here."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
-
-
-@dataclass
-class FileDelta:
-    path: str
-    before: Optional[bytes]
-    after: Optional[bytes]
-
-
-@dataclass
-class ExtractedDelta:
-    source: str
-    deltas: List[FileDelta]
-    manifest_commit: Optional[str] = None
-    raw_patch: Optional[bytes] = None
-    owners: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -25,15 +10,32 @@ class GroupResult:
     path: str
     files: List[str]
     status: str = "not_run"
-    conflicts: List[dict] = field(default_factory=list)
-    forced: List[dict] = field(default_factory=list)
     reason: Optional[str] = None
+    _conflicts: Dict[str, str] = field(default_factory=dict, init=False)
+    _forced: List[dict] = field(default_factory=list, init=False)
 
-    def add_reason(self, message):
+    def add_reason(self, message: str) -> None:
         self.reason = "; ".join(filter(None, (self.reason, message)))
 
-    def payload(self):
-        return {key: value for key, value in vars(self).items() if value is not None}
+    def record_conflict(self, path: str, kind: str) -> None:
+        self._conflicts.setdefault(path, kind)
+
+    def record_forced(self, action: dict) -> None:
+        self._forced.append(action)
+
+    @property
+    def conflicted(self) -> bool:
+        return bool(self._conflicts)
+
+    def payload(self) -> dict:
+        result = {
+            "path": self.path, "files": self.files, "status": self.status,
+            "conflicts": [{"path": p, "type": self._conflicts[p]} for p in sorted(self._conflicts)],
+            "forced": list(self._forced),
+        }
+        if self.reason is not None:
+            result["reason"] = self.reason
+        return result
 
 
 @dataclass
@@ -41,76 +43,90 @@ class Transfer:
     source: str
     target: str
     dry_run: bool
-    files: List[str]
     force: bool = False
-    groups: List[GroupResult] = field(default_factory=list)
-    current: Optional[GroupResult] = None
-    execution_started: bool = False
-    interrupted: bool = False
-    errors: List[str] = field(default_factory=list)
-    warnings: List[dict] = field(default_factory=list)
+    files: List[str] = field(default_factory=list, init=False)
+    _groups: List[GroupResult] = field(default_factory=list, init=False)
+    execution_started: bool = field(default=False, init=False)
+    interrupted: bool = field(default=False, init=False)
+    _errors: List[str] = field(default_factory=list, init=False)
+    _warnings: List[dict] = field(default_factory=list, init=False)
+    _release_failed: bool = field(default=False, init=False)
 
-    def prepare(self, path, files):
+    def select(self, paths) -> List[str]:
+        self.files = sorted(paths)
+        return self.files
+
+    def add_group(self, path: str, files: List[str]) -> GroupResult:
         group = GroupResult(path, files)
-        self.groups.append(group)
+        self._groups.append(group)
         return group
 
-    def begin(self, group):
-        # An explicit preview executes a command too. Internal safety probes
-        # before a real apply remain preflight and never call begin().
-        self.current = group
-        self.execution_started = True
-
     @property
-    def write_started(self):
+    def write_started(self) -> bool:
         return self.execution_started and not self.dry_run
 
-    def finish(self, group):
-        if group.reason:
-            group.status = "incomplete"
-        elif group.conflicts:
-            group.status = "conflicted"
+    @contextmanager
+    def run_group(self, group: GroupResult):
+        """Scope execution of one target group so status and failure evidence stay bound to it."""
+        self.execution_started = True
+        try:
+            yield group
+        except (Exception, KeyboardInterrupt) as exc:
+            self.fail(exc, group=group)
         else:
-            group.status = self._success()
-        self.current = None
+            if group.reason:
+                group.status = "incomplete"
+            elif group.conflicted:
+                group.status = "conflicted"
+            else:
+                group.status = self._success()
 
-    def reject_all(self, reason, warnings=()):
-        for warning in warnings:
-            self.warnings.append(warning)
-        if self.groups:
-            for group in self.groups:
-                group.status = "rejected"
-        self.errors.append(reason)
-        self.current = None
+    def reject_group(self, group: GroupResult, reason: str) -> None:
+        group.status = "rejected"
+        group.add_reason(reason)
 
-    def fail(self, exc):
+    def reject_all(self, reason: str, warnings=()) -> None:
+        self._warnings.extend(warnings)
+        for group in self._groups:
+            group.status = "rejected"
+        self._errors.append(reason)
+
+    def fail(self, exc, *, group: Optional[GroupResult] = None) -> None:
         if isinstance(exc, KeyboardInterrupt):
             self.interrupted = True
             message = "Interrupted; inspect the target before retrying"
         else:
             message = str(exc) or type(exc).__name__
-        if self.current is not None:
-            group = self.current
+        if group is not None:
             group.status = "incomplete" if self.execution_started else "rejected"
             group.add_reason(message)
-            self.current = None
         else:
-            self.errors.append(message)
+            self._errors.append(message)
 
-    def _success(self):
+    def release_failed(self, exc, *, operation: str = "merge") -> None:
+        # Keep completed groups intact, including native conflict evidence.
+        self._release_failed = self._status() != "rejected"
+        if isinstance(exc, KeyboardInterrupt):
+            self.interrupted = True
+        self._errors.append(f"Lock release failed after {operation}: {str(exc) or type(exc).__name__}")
+
+    def _success(self) -> str:
         return "planned" if self.dry_run and self.target != "svn" else "applied"
 
-    def _status(self):
-        if self.errors:
+    def _status(self) -> str:
+        if self._release_failed:
+            return "incomplete"
+        if self._errors:
             return "incomplete" if self.execution_started else "rejected"
-        statuses = {g.status for g in self.groups}
+        statuses = {g.status for g in self._groups}
         if "rejected" in statuses and not self.write_started:
             return "rejected"
         if statuses - {"applied", "planned", "conflicted"}:
             return "incomplete"
         return "conflicted" if "conflicted" in statuses else self._success()
 
-    def result(self):
+    def result(self) -> dict:
+        groups = [group.payload() for group in self._groups]
         payload = {
             "source": self.source,
             "target": self.target,
@@ -118,26 +134,15 @@ class Transfer:
             "force": self.force,
             "status": self._status(),
             "files": self.files,
-            "conflicts": [item for group in self.groups for item in group.conflicts],
-            "forced": [item for group in self.groups for item in group.forced],
-            "groups": [group.payload() for group in self.groups],
+            "conflicts": [item for group in groups for item in group["conflicts"]],
+            "forced": [item for group in groups for item in group["forced"]],
+            "groups": groups,
         }
-        reasons = [group.reason for group in self.groups if group.reason]
-        if reasons or self.errors:
-            payload["reason"] = "; ".join(dict.fromkeys(reasons + self.errors))
+        reasons = [group.reason for group in self._groups if group.reason]
+        if reasons or self._errors:
+            payload["reason"] = "; ".join(dict.fromkeys(reasons + self._errors))
         if self.interrupted:
             payload["interrupted"] = True
-        if self.warnings:
-            payload["warnings"] = self.warnings
+        if self._warnings:
+            payload["warnings"] = self._warnings
         return payload
-
-
-def record_release_failure(result, exc):
-    """Preserve completed groups even if releasing the workspace lock fails."""
-    if result["status"] != "rejected":
-        result["status"] = "incomplete"
-    if isinstance(exc, KeyboardInterrupt):
-        result["interrupted"] = True
-    note = f"Lock release failed after {result.get('operation', 'merge')}: {str(exc) or type(exc).__name__}"
-    result["reason"] = "; ".join(filter(None, (result.get("reason"), note)))
-    return result

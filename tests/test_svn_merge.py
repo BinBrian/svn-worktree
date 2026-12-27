@@ -1,4 +1,4 @@
-from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -10,12 +10,10 @@ import unittest
 from unittest.mock import patch as mock_patch
 
 from svnwt.cli import _cli_prefix, _quote_cli_arg, main as cli_main
-from svnwt.config import is_link
-from svnwt.patch import merge
+from svnwt.exchange import merge
 from svnwt.process import Error, git, svn, svn_capture
-from svnwt.project import Project
+from svnwt import locks
 from svnwt import svn as svn_api
-from svnwt.svn_merge import _merge_env
 
 try:
     from tests.support import SvnwtTestCase, snapshot
@@ -30,10 +28,10 @@ class MergeLocaleTests(unittest.TestCase):
             ({"LC_CTYPE": "en_US.UTF-8", "LANG": "C"}, "en_US.UTF-8"),
             ({"LANG": "en_US.UTF-8", "LANGUAGE": "fr"}, "en_US.UTF-8"),
         ):
-            with self.subTest(env=env), mock_patch("svnwt.svn_merge.os") as system:
+            with self.subTest(env=env), mock_patch("svnwt.svn.os") as system:
                 system.name = "posix"
                 system.environ = env
-                overrides = _merge_env()
+                overrides = svn_api.merge_env()
                 self.assertFalse(overrides["LC_ALL"])
                 self.assertEqual(overrides["LC_CTYPE"], expected)
                 self.assertEqual(overrides["LC_MESSAGES"], "C")
@@ -189,15 +187,16 @@ class SvnMergeTests(SvnwtTestCase):
         self.assertEqual((svn_dir / " lone.txt").read_bytes(), b"top\nsvn-space\nbot\n")
 
     def test_unversioned_parent_dir_and_add_vs_add_preversioning_and_revert_roundtrip(self):
-        """P0 + Rows 1-3: unversioned parent dir mixing preversion_merge, preversion_same, merge_add, and untracked sibling."""
+        """Unknown children block delivery. Authorized additions preserve siblings and native conflicts."""
         wt = self.initialize()
         svn_dir = self.project.config.svn_path
 
-        # Worktree adds 4 files under `udir/` plus 2 files matching existing versioned files.
+        # Worktree adds five files under `udir/` plus 2 files matching existing versioned files.
         (wt / "udir").mkdir()
         (wt / "udir" / "new.txt").write_bytes(b"brand new in udir\n")
         (wt / "udir" / "same.txt").write_bytes(b"identical content\n")
         (wt / "udir" / "diff.txt").write_bytes(b"wt diff content\n")
+        (wt / "udir" / "both_empty.txt").write_bytes(b"")
         (wt / "udir" / "empty_local.txt").write_bytes(b"filled by wt\n")
         (wt / "ver_same.txt").write_bytes(b"already same\n")
         (wt / "ver_diff.txt").write_bytes(b"wt ver diff\n")
@@ -216,11 +215,21 @@ class SvnMergeTests(SvnwtTestCase):
         (svn_dir / "udir" / "keep.txt").write_bytes(b"untouched untracked sibling\n")
         (svn_dir / "udir" / "same.txt").write_bytes(b"identical content\n")
         (svn_dir / "udir" / "diff.txt").write_bytes(b"local unversioned content\n")
+        (svn_dir / "udir" / "both_empty.txt").write_bytes(b"")
         (svn_dir / "udir" / "empty_local.txt").write_bytes(b"")
 
-        # 1) --dry-run predicts BOTH add_add conflicts without touching `udir` or adding anything to SVN!
+        # A '?' parent hides its children's status. Never infer permission from it.
+        self.assert_forbidden("udir/same.txt", "Unknown SVN status")
+        svn(svn_dir, "add", "--depth=empty", "udir")
         before = snapshot(svn_dir)
-        dry = self._run_cli("merge", "a", "svn", "--dry-run")
+        for flags in [[], ["--dry-run"]]:
+            res = self._run_cli("merge", "a", "svn", *flags)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            warnings = json.loads(res.stdout)["warnings"]
+            self.assertEqual({w["path"] for w in warnings if w["kind"] == "add_vs_unversioned"},
+                             {"udir/same.txt", "udir/diff.txt", "udir/empty_local.txt", "udir/both_empty.txt"})
+            self.assertEqual(snapshot(svn_dir), before)
+        dry = self._run_cli("merge", "a", "svn", "--dry-run", "--force")
         self.assertEqual(dry.returncode, 3, dry.stdout + dry.stderr)
         dry_json = json.loads(dry.stdout.decode("ascii"))
         self.assertEqual(dry_json["status"], "conflicted")
@@ -232,11 +241,8 @@ class SvnMergeTests(SvnwtTestCase):
             ],
         )
         self.assertEqual(snapshot(svn_dir), before)
-        self.assertEqual(svn_api.wc_status_map(svn_dir)["udir"]["item"], "unversioned")
-
-        # 2) Formal merge versions udir (--depth=empty), adds new.txt & same.txt, fills empty_local.txt,
-        #    turns diff.txt & ver_diff.txt into native SVN C conflicts, and keeps udir/keep.txt unversioned!
-        res = self._run_cli("merge", "a", "svn")
+        self.assertEqual(svn_api.wc_status_map(svn_dir)["udir/diff.txt"]["item"], "unversioned")
+        res = self._run_cli("merge", "a", "svn", "--force")
         self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
         out = json.loads(res.stdout.decode("ascii"))
         self.assertEqual(out["status"], "conflicted")
@@ -250,6 +256,9 @@ class SvnMergeTests(SvnwtTestCase):
         smap = svn_api.wc_status_map(svn_dir)
         self.assertEqual(smap["udir"]["item"], "added")
         self.assertEqual(smap["udir/new.txt"]["item"], "added")
+        self.assertEqual(smap["udir/both_empty.txt"]["item"], "added")
+        self.assertEqual({item["path"] for item in out["forced"] if item["action"] == "add_vs_unversioned"},
+                         {"udir/same.txt", "udir/diff.txt", "udir/empty_local.txt", "udir/both_empty.txt"})
         self.assertEqual(smap["udir/same.txt"]["item"], "added")
         self.assertEqual(smap["udir/empty_local.txt"]["item"], "added")
         self.assertEqual(smap["udir/diff.txt"]["item"], "conflicted")
@@ -318,10 +327,14 @@ class SvnMergeTests(SvnwtTestCase):
         shutil.rmtree(svn_dir / "missdir")
         (svn_dir / "edit_unver.txt").write_bytes(b"local unversioned replacement\n")
 
+        self.assert_forbidden("deldir/a.txt", "deleted SVN ancestor")
+        self.assert_forbidden("missdir/m.txt", "missing SVN ancestor")
+        allowed = ["--path", "remove.txt", "--path", "remote_del.txt", "--path", "edit_unver.txt",
+                   "--path", "empty_over.txt", "--path", "app.txt"]
         # Normal mode (both --dry-run and formal): ENTIRE batch rejected upfront with zero writes and full warnings!
         before = snapshot(svn_dir)
         for flag in (["--dry-run"], []):
-            res = self._run_cli("merge", "a", "svn", *flag)
+            res = self._run_cli("merge", "a", "svn", *allowed, *flag)
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             out = json.loads(res.stdout.decode("ascii"))
             self.assertEqual(out["status"], "rejected")
@@ -330,15 +343,13 @@ class SvnMergeTests(SvnwtTestCase):
             warning_kinds = {(w["path"], w["kind"]) for w in out["warnings"]}
             self.assertIn(("remove.txt", "delete_vs_edit"), warning_kinds)
             self.assertIn(("remote_del.txt", "edit_vs_delete"), warning_kinds)
-            self.assertIn(("deldir", "scheduled_deleted_ancestor"), warning_kinds)
-            self.assertIn(("missdir", "missing_ancestor_directory"), warning_kinds)
             self.assertIn(("edit_unver.txt", "edit_vs_unversioned"), warning_kinds)
             self.assertIn(("empty_over.txt", "empty_add_onto_nonempty"), warning_kinds)
             self.assertIn("--force", res.stderr.decode("utf-8", "replace"))
             self.assertEqual(snapshot(svn_dir), before)
 
         # --dry-run --force plans all forced actions and predicts edit_unver.txt conflict with ZERO writes!
-        dry_f = self._run_cli("merge", "a", "svn", "--dry-run", "--force")
+        dry_f = self._run_cli("merge", "a", "svn", *allowed, "--dry-run", "--force")
         self.assertEqual(dry_f.returncode, 3, dry_f.stdout + dry_f.stderr)
         dry_f_out = json.loads(dry_f.stdout.decode("ascii"))
         self.assertTrue(dry_f_out["force"])
@@ -348,7 +359,7 @@ class SvnMergeTests(SvnwtTestCase):
         self.assertEqual(snapshot(svn_dir), before)
 
         # Formal --force resolves every structural conflict, preserves sibling D/! states, and keeps native C on edit_unver.txt!
-        res_f = self._run_cli("merge", "a", "svn", "--force")
+        res_f = self._run_cli("merge", "a", "svn", *allowed, "--force")
         self.assertEqual(res_f.returncode, 3, res_f.stdout + res_f.stderr)
         out_f = json.loads(res_f.stdout.decode("ascii"))
         self.assertTrue(out_f["force"])
@@ -357,8 +368,6 @@ class SvnMergeTests(SvnwtTestCase):
         forced_map = {(f["path"], f["action"]) for f in out_f["forced"]}
         self.assertIn(("remove.txt", "delete_vs_edit"), forced_map)
         self.assertIn(("remote_del.txt", "edit_vs_delete_add"), forced_map)
-        self.assertIn(("deldir", "revert_deleted_ancestor"), forced_map)
-        self.assertIn(("missdir", "revert_missing_ancestor"), forced_map)
         self.assertIn(("empty_over.txt", "truncate_empty_add"), forced_map)
 
         smap = svn_api.wc_status_map(svn_dir)
@@ -366,18 +375,26 @@ class SvnMergeTests(SvnwtTestCase):
         self.assertEqual(smap["remove.txt"]["item"], "deleted")
         self.assertEqual((svn_dir / "remote_del.txt").read_bytes(), b"wt edited deleted file\n")
         self.assertEqual(smap["remote_del.txt"]["item"], "added")
-        self.assertEqual((svn_dir / "deldir" / "a.txt").read_bytes(), b"wt edited in deldir\n")
-        # Shallow revert of deldir preserved sibling.txt's scheduled deletion!
-        self.assertEqual(smap["deldir/sibling.txt"]["item"], "deleted")
-        self.assertEqual((svn_dir / "missdir" / "m.txt").read_bytes(), b"wt edited in missdir\n")
-        # Shallow revert of missdir preserved other.txt's missing state!
-        self.assertEqual(smap["missdir/other.txt"]["item"], "missing")
+        self.assertEqual(smap["deldir"]["item"], "deleted")
+        self.assertEqual(smap["missdir"]["item"], "missing")
         self.assertEqual((svn_dir / "empty_over.txt").read_bytes(), b"")
         self.assertEqual((svn_dir / "app.txt").read_bytes(), b"first\nclean-wt\nthird\n")
         self.assertEqual(smap["edit_unver.txt"]["item"], "conflicted")
 
-    def test_force_type_obstruction_strict_nested_vcs_junction_collateral_and_ancestor_file(self):
-        """P0-3: strict dir check rejects root .git file & junctions; previews collateral & records actual obstacle path."""
+    def assert_forbidden(self, path, reason):
+        root = self.project.config.svn_path
+        before = snapshot(root), svn_api.wc_status_map(root, no_ignore=True)
+        for flags in [(), ("--dry-run",), ("--force",), ("--force", "--dry-run")]:
+            with self.subTest(path=path, flags=flags):
+                result = self._run_cli("merge", "a", "svn", "--path", path, *flags)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                data = json.loads(result.stdout)
+                self.assertEqual(data["status"], "rejected")
+                self.assertIn(reason, data["reason"])
+                self.assertNotIn("--force", data["reason"])
+                self.assertEqual((snapshot(root), svn_api.wc_status_map(root, no_ignore=True)), before)
+
+    def test_directory_and_file_obstructions_are_never_replaced(self):
         wt = self.initialize()
         svn_dir = self.project.config.svn_path
 
@@ -396,98 +413,10 @@ class SvnMergeTests(SvnwtTestCase):
         git(wt, "add", "obsdir", "file_anc/child.txt")
         git(wt, "commit", "-m", "add obsdir file and file_anc/child.txt")
 
-        # 1) P0-3: Root `.git` regular file (Git linked worktree!) inside obstructing dir MUST be hard rejected even with --force!
-        (svn_dir / "obsdir" / ".git").write_bytes(b"gitdir: /some/linked/worktree\n")
-        before_git = snapshot(svn_dir)
-        res_git = self._run_cli("merge", "a", "svn", "--path", "obsdir", "--force")
-        self.assertEqual(res_git.returncode, 1)
-        out_git = json.loads(res_git.stdout.decode("ascii"))
-        self.assertEqual(out_git["status"], "rejected")
-        self.assertIn("nested version-control metadata", out_git["reason"])
-        self.assertEqual(snapshot(svn_dir), before_git)
-        (svn_dir / "obsdir" / ".git").unlink()
-
-        # 2) P0-3: Directory link/junction inside obstructing dir MUST be hard rejected even with --force!
-        link_sub = svn_dir / "obsdir" / "sub_link"
-        outside_target = self.root / "outside_dir"
-        outside_target.mkdir()
-        (outside_target / "precious.txt").write_bytes(b"precious outside\n")
-        created_link = False
-        if os.name == "nt":
-            mk = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(link_sub), str(outside_target)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            created_link = mk.returncode == 0
-        else:
-            try:
-                link_sub.symlink_to(outside_target)
-                created_link = True
-            except OSError:
-                created_link = False
-        # Exercise the real junction detector whenever the platform allows it.
-        link_check = nullcontext()
-        if not created_link:
-            link_sub.mkdir()
-            link_check = mock_patch("svnwt.files.is_link", side_effect=lambda p: p == link_sub or is_link(p))
-        try:
-            with link_check, self.assertRaisesRegex(Error, "symbolic link or junction"):
-                merge(self.project, "a", "svn", paths=["obsdir"], force=True)
-            self.assertTrue(link_sub.is_dir())
-            self.assertEqual((outside_target / "precious.txt").read_bytes(), b"precious outside\n")
-        finally:
-            if created_link and os.name != "nt":
-                link_sub.unlink()
-            elif link_sub.exists() or os.path.islink(link_sub):
-                os.rmdir(link_sub)
-
-        # 3) Untracked & ignored siblings inside obsdir: normal mode & --dry-run --force clearly report collateral files!
-        (svn_dir / "obsdir" / "untracked.txt").write_bytes(b"untracked sibling\n")
-        (svn_dir / "obsdir" / "ignored.tmp").write_bytes(b"ignored sibling\n")
-        svn(svn_dir, "propset", "svn:ignore", "*.tmp\n", "obsdir")
-        # Directory property on obsdir must ALSO block force deletion!
-        with self.assertRaisesRegex(Error, "local property changes|properties are unsupported"):
-            merge(self.project, "a", "svn", paths=["obsdir"], force=True)
-        svn(svn_dir, "revert", "obsdir")
-
-        res_warn = self._run_cli("merge", "a", "svn", "--path", "obsdir")
-        self.assertEqual(res_warn.returncode, 1)
-        out_warn = json.loads(res_warn.stdout.decode("ascii"))
-        self.assertEqual(out_warn["status"], "rejected")
-        self.assertIn("3 file(s) inside", out_warn["warnings"][0]["message"])
-
-        dry_obs = self._run_cli("merge", "a", "svn", "--path", "obsdir", "--dry-run", "--force")
-        self.assertEqual(dry_obs.returncode, 0, dry_obs.stderr)
-        dry_obs_out = json.loads(dry_obs.stdout.decode("ascii"))
-        self.assertEqual(dry_obs_out["forced"][0]["path"], "obsdir")
-        self.assertEqual(dry_obs_out["forced"][0]["action"], "replace_dir_with_file")
-        self.assertIn("3 file(s)", dry_obs_out["forced"][0]["detail"])
-        self.assertTrue((svn_dir / "obsdir").is_dir())
-
-        # Formal --force replaces obsdir with file (`R`)!
-        ok_obs = self._run_cli("merge", "a", "svn", "--path", "obsdir", "--force")
-        self.assertEqual(ok_obs.returncode, 0, ok_obs.stdout + ok_obs.stderr)
-        ok_obs_out = json.loads(ok_obs.stdout.decode("ascii"))
-        self.assertEqual(ok_obs_out["status"], "applied")
-        self.assertTrue((svn_dir / "obsdir").is_file())
-        self.assertEqual((svn_dir / "obsdir").read_bytes(), b"obsdir is now a file\n")
-        self.assertEqual(svn_api.wc_status_map(svn_dir)["obsdir"]["item"], "replaced")
-
-        # 4) P0-3: `--path file_anc/child.txt --force` records actual obstructing ancestor `file_anc` in `forced`!
-        warn_anc = self._run_cli("merge", "a", "svn", "--path", "file_anc/child.txt")
-        self.assertEqual(warn_anc.returncode, 1)
-        warn_anc_out = json.loads(warn_anc.stdout.decode("ascii"))
-        self.assertEqual(warn_anc_out["warnings"][0]["path"], "file_anc")
-
-        ok_anc = self._run_cli("merge", "a", "svn", "--path", "file_anc/child.txt", "--force")
-        self.assertEqual(ok_anc.returncode, 0, ok_anc.stdout + ok_anc.stderr)
-        ok_anc_out = json.loads(ok_anc.stdout.decode("ascii"))
-        self.assertEqual(ok_anc_out["status"], "applied")
-        self.assertEqual(ok_anc_out["forced"][0]["path"], "file_anc")
-        self.assertEqual(ok_anc_out["forced"][0]["action"], "replace_file_with_dir")
-        self.assertEqual((svn_dir / "file_anc" / "child.txt").read_bytes(), b"child inside replaced file\n")
-        self.assertEqual(svn_api.wc_status_map(svn_dir)["file_anc"]["item"], "replaced")
-        self.assertEqual(svn_api.wc_status_map(svn_dir)["file_anc/child.txt"]["item"], "added")
+        (svn_dir / "obsdir" / ".git").write_bytes(b"gitdir: ../other\n")
+        (svn_dir / "obsdir" / "keep.txt").write_bytes(b"untracked sibling\n")
+        self.assert_forbidden("obsdir", "target directory")
+        self.assert_forbidden("file_anc/child.txt", "File blocks")
 
     def test_auto_props_isolation_base_props_keep_local_sparse_wc_noop_and_partial_forced_error(self):
         """P1-1..P1-4: auto-props isolation, D BASE props, keep-local edit, sparse WC, already-equal target, mid-force error."""
@@ -518,7 +447,7 @@ class SvnMergeTests(SvnwtTestCase):
         (svn_dir / "auto_pre.txt").write_bytes(b"preversion with auto props\n")
 
         env_auto = {**os.environ, "SVNWT_SVN_CONFIG_DIR": str(cfg_dir)}
-        res_auto = self._run_cli("merge", "a", "svn", "--path", "auto_new.txt", "--path", "auto_pre.txt", env=env_auto)
+        res_auto = self._run_cli("merge", "a", "svn", "--path", "auto_new.txt", "--path", "auto_pre.txt", "--force", env=env_auto)
         self.assertEqual(res_auto.returncode, 0, res_auto.stdout + res_auto.stderr)
         for name in ("auto_new.txt", "auto_pre.txt"):
             pl = svn_api.xml(svn_dir, "proplist", str(svn_dir / name) + "@")
@@ -657,12 +586,12 @@ class SvnMergeTests(SvnwtTestCase):
         (wt / "dir" / "add.txt").write_bytes(b"lower dir\n")
         git(wt, "add", "dir/add.txt")
         before_case = snapshot(svn_dir)
-        with mock_patch("svnwt.svn_merge.is_case_insensitive", return_value=True):
+        with mock_patch("svnwt.svn_plan.is_case_insensitive", return_value=True):
             with self.assertRaisesRegex(Error, r"Case-alias collision.*Dir.*dir"):
                 merge(self.project, "a", "svn", paths=["dir/add.txt"])
         self.assertEqual(snapshot(svn_dir), before_case)
         svn(svn_dir, "delete", "Dir")
-        with mock_patch("svnwt.svn_merge.is_case_insensitive", return_value=True):
+        with mock_patch("svnwt.svn_plan.is_case_insensitive", return_value=True):
             with self.assertRaisesRegex(Error, r"Case-alias collision.*Dir.*dir"):
                 merge(self.project, "a", "svn", paths=["dir/add.txt"], force=True)
         svn(svn_dir, "revert", "-R", "Dir")
@@ -704,7 +633,7 @@ class SvnMergeTests(SvnwtTestCase):
         svn(svn_dir, "revert", "app.txt")
 
         # 7) Workspace lock release failure after real SVN merge preserves `incomplete` + applied group.
-        real_ws_lock = Project.workspace_lock
+        real_ws_lock = locks.workspace_lock
 
         @contextmanager
         def fail_on_unlock(proj_self, ws_name, timeout=None):
@@ -714,7 +643,7 @@ class SvnMergeTests(SvnwtTestCase):
                 raise OSError("injected lock release failure")
 
         out_buf, err_buf = io.StringIO(), io.StringIO()
-        with mock_patch.object(Project, "workspace_lock", fail_on_unlock), \
+        with mock_patch("svnwt.exchange.workspace_lock", fail_on_unlock), \
                 redirect_stdout(out_buf), redirect_stderr(err_buf):
             rc = cli_main(["-C", str(self.project_root), "merge", "a", "svn", "--path", "app.txt"])
         self.assertEqual(rc, 1)
@@ -765,7 +694,7 @@ class SvnMergeTests(SvnwtTestCase):
         rmtree_readonly(svn_dir / "libs")
 
         before = snapshot(svn_dir)
-        with mock_patch("svnwt.svn_merge.is_case_insensitive", return_value=True):
+        with mock_patch("svnwt.svn_plan.is_case_insensitive", return_value=True):
             for dry in (True, False):
                 with self.assertRaisesRegex(Error, r"External checkout is missing"):
                     merge(self.project, "a", "svn", paths=["Libs/new.txt"], dry_run=dry)
@@ -777,7 +706,7 @@ class SvnMergeTests(SvnwtTestCase):
         svn(svn_dir, "revert", "app.txt")
 
         svn(svn_dir, "propset", "svn:externals", "--", f"-r 2 {self.external_url} fixed\n", ".")
-        with mock_patch("svnwt.svn_merge.is_case_insensitive", return_value=True):
+        with mock_patch("svnwt.svn_plan.is_case_insensitive", return_value=True):
             for dry in (True, False):
                 with self.assertRaisesRegex(Error, r"Case-alias collision with SVN external path.*libs.*Libs"):
                     merge(self.project, "a", "svn", paths=["Libs/new.txt"], dry_run=dry)
@@ -858,46 +787,6 @@ class SvnMergeTests(SvnwtTestCase):
         self.assertEqual(smap_pure["pure_u/sub/keep.log"]["item"], "unversioned")
         self.assertEqual((svn_dir / "pure_u" / "sub" / "only_new.txt").read_bytes(), b"pure add in 2-level udir\n")
 
-        # 2) Mixed 2-level unversioned dir `nested_u/deep/` with preversion_same, preversion_merge, merge_add,
-        #    and an unversioned obstructing dir `nested_u/deep/obsdir` replaced via `--force`!
-        (wt / "nested_u" / "deep").mkdir(parents=True)
-        (wt / "nested_u" / "deep" / "same.txt").write_bytes(b"same deep\n")
-        (wt / "nested_u" / "deep" / "diff.txt").write_bytes(b"wt deep\n")
-        (wt / "nested_u" / "deep" / "added.txt").write_bytes(b"added deep\n")
-        (wt / "nested_u" / "deep" / "obsdir").write_bytes(b"replaced unversioned dir\n")
-        git(wt, "add", "nested_u")
-        git(wt, "commit", "-m", "nested 2-level udir mixed")
-
-        (svn_dir / "nested_u" / "deep" / "obsdir").mkdir(parents=True)
-        (svn_dir / "nested_u" / "deep" / "obsdir" / "junk.txt").write_bytes(b"junk\n")
-        (svn_dir / "nested_u" / "deep" / "same.txt").write_bytes(b"same deep\n")
-        (svn_dir / "nested_u" / "deep" / "diff.txt").write_bytes(b"local deep\n")
-        (svn_dir / "nested_u" / "deep" / "stay.tmp").write_bytes(b"stay untracked\n")
-
-        before_nested = snapshot(svn_dir)
-        with mock_patch("svnwt.svn_merge.tempfile.mkdtemp") as mkdtemp_spy:
-            dry_nested = merge(self.project, "a", "svn", paths=["nested_u"], dry_run=True, force=True)
-            mkdtemp_spy.assert_not_called()
-        self.assertEqual(dry_nested["status"], "conflicted")
-        self.assertEqual(dry_nested["conflicts"], [{"path": "nested_u/deep/diff.txt", "type": "add_add"}])
-        self.assertEqual(dry_nested["forced"][0]["path"], "nested_u/deep/obsdir")
-        self.assertEqual(snapshot(svn_dir), before_nested)
-
-        res_nested = self._run_cli("merge", "a", "svn", "--path", "nested_u", "--force")
-        self.assertEqual(res_nested.returncode, 3, res_nested.stdout + res_nested.stderr)
-        out_nested = json.loads(res_nested.stdout.decode("ascii"))
-        self.assertEqual(out_nested["status"], "conflicted")
-        self.assertEqual(out_nested["conflicts"], [{"path": "nested_u/deep/diff.txt", "type": "add_add"}])
-        smap_nested = svn_api.wc_status_map(svn_dir)
-        self.assertEqual(smap_nested["nested_u"]["item"], "added")
-        self.assertEqual(smap_nested["nested_u/deep"]["item"], "added")
-        self.assertEqual(smap_nested["nested_u/deep/same.txt"]["item"], "added")
-        self.assertEqual(smap_nested["nested_u/deep/added.txt"]["item"], "added")
-        self.assertEqual(smap_nested["nested_u/deep/obsdir"]["item"], "added")
-        self.assertEqual(smap_nested["nested_u/deep/diff.txt"]["item"], "conflicted")
-        self.assertEqual(smap_nested["nested_u/deep/stay.tmp"]["item"], "unversioned")
-        self.assertEqual((svn_dir / "nested_u" / "deep" / "obsdir").read_bytes(), b"replaced unversioned dir\n")
-
     def test_sparse_excluded_ancestor_and_sparse_obstructing_dir_rejected_even_with_force(self):
         """Regressions: ancestor dir depth=exclude and obstructing dir containing depth=exclude child."""
         (self.seed / "ex_anc").mkdir()
@@ -930,14 +819,14 @@ class SvnMergeTests(SvnwtTestCase):
         before = snapshot(svn_dir)
         for target_rel, expected_sparse_path in (
             ("ex_anc/sub/brand_new.txt", "ex_anc"),
-            ("sparse_obs", "sparse_obs/sub/hidden.txt"),
+            ("sparse_obs", "sparse_obs"),
         ):
             for flag in ((), ("--force",), ("--dry-run", "--force")):
                 res = self._run_cli("merge", "a", "svn", "--path", target_rel, *flag)
                 self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
                 out = json.loads(res.stdout.decode("ascii"))
                 self.assertEqual(out["status"], "rejected")
-                self.assertIn("Sparse SVN working copy (depth=exclude)", out["reason"])
+                self.assertIn("target directory" if target_rel == "sparse_obs" else "Sparse SVN working copy (depth=exclude)", out["reason"])
                 self.assertIn(expected_sparse_path, out["reason"])
                 self.assertEqual(snapshot(svn_dir), before)
 
@@ -997,7 +886,7 @@ class SvnMergeTests(SvnwtTestCase):
         for flag in ((), ("--force",)):
             res_pf = self._run_cli("merge", "a", "svn", "--path", "prop_f_anc/c.txt", *flag)
             self.assertEqual(res_pf.returncode, 1)
-            self.assertIn("properties are unsupported (BASE): prop_f_anc", json.loads(res_pf.stdout.decode("ascii"))["reason"])
+            self.assertIn("deleted SVN ancestor: prop_f_anc", json.loads(res_pf.stdout.decode("ascii"))["reason"])
         svn(svn_dir, "revert", "prop_f_anc")
 
         # 3) `delete_vs_unversioned` + `delete_vs_kept_local` mixed with clean `app.txt`:
@@ -1037,32 +926,10 @@ class SvnMergeTests(SvnwtTestCase):
         svn(svn_dir, "delete", "gone_f_anc")
         svn(svn_dir, "delete", "--keep-local", "deldir_kl")
 
-        warn_kl_obs = self._run_cli(
-            "merge", "a", "svn", "--path", "gone_f_anc/c.txt", "--path", "deldir_kl"
-        )
-        self.assertEqual(warn_kl_obs.returncode, 1)
-        warn_kl_kinds = {(w["path"], w["kind"]) for w in json.loads(warn_kl_obs.stdout.decode("ascii"))["warnings"]}
-        self.assertIn(("gone_f_anc", "type_obstruction"), warn_kl_kinds)
-        self.assertNotIn(("gone_f_anc", "scheduled_deleted_ancestor"), warn_kl_kinds)
-        self.assertIn(("deldir_kl", "scheduled_deleted_ancestor"), warn_kl_kinds)
-        self.assertIn(("deldir_kl/obs_file", "type_obstruction"), warn_kl_kinds)
-        self.assertIn(("deldir_kl/obs_sub", "type_obstruction"), warn_kl_kinds)
+        self.assert_forbidden("gone_f_anc/c.txt", "deleted SVN ancestor")
+        self.assert_forbidden("deldir_kl", "deleted SVN ancestor")
+        self.assertTrue((svn_dir / "deldir_kl/stay_del.txt").is_file())
 
-        ok_kl_obs = self._run_cli(
-            "merge", "a", "svn", "--path", "gone_f_anc/c.txt", "--path", "deldir_kl", "--force"
-        )
-        self.assertEqual(ok_kl_obs.returncode, 0, ok_kl_obs.stdout + ok_kl_obs.stderr)
-        smap_kl = svn_api.wc_status_map(svn_dir)
-        self.assertEqual(smap_kl["gone_f_anc"]["item"], "replaced")
-        self.assertEqual(smap_kl["gone_f_anc/c.txt"]["item"], "added")
-        self.assertEqual(smap_kl["deldir_kl/obs_file"]["item"], "replaced")
-        self.assertEqual(smap_kl["deldir_kl/obs_file/c.txt"]["item"], "added")
-        self.assertEqual(smap_kl["deldir_kl/obs_sub"]["item"], "replaced")
-        self.assertEqual((svn_dir / "deldir_kl" / "obs_sub").read_bytes(), b"under D-keep-local dir->file\n")
-        # Sibling deletion under deldir_kl is preserved!
-        self.assertEqual(smap_kl["deldir_kl/stay_del.txt"]["item"], "deleted")
-
-        # 5) `_validate_delta_paths` preflight error in `patch.merge()` preserves `files` in CLI error JSON!
         (wt / "remove.txt").unlink()
         (wt / "remove.txt").mkdir()
         (wt / "remove.txt" / "swap.txt").write_bytes(b"single patch file->dir swap\n")

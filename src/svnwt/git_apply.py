@@ -1,15 +1,19 @@
-"""Git target checks and native cherry-pick transfer on top of baseline R."""
+"""SVN-to-Git source verification, Git target checks and native cherry-pick transfer."""
 
 from pathlib import Path
 import re
 import tempfile
 from typing import Dict, List, Optional, Set, Tuple
 
+from . import svn as svn_api
 from .config import contained
-from .files import _find_disk_case_collision, find_path_conflict, is_case_insensitive, text_change
-from .process import Error, _decode_output, blobs, chunk_args, git, git_capture
-from .project import phase
-from .transfer import FileDelta
+from .delta import FileDelta
+from .files import (
+    find_disk_case_collision, find_ignored_path_conflict, is_case_insensitive, parent_paths, text_change,
+    unmerged_paths,
+)
+from .process import Error, blobs, chunk_args, decode_output, git, git_capture, phase
+from .transfer import GroupResult
 
 _TRANSFER_COMMIT_SUBJECT = "svnwt transfer from svn"
 _EXPECTED_CONFLICT_RE = re.compile(
@@ -17,17 +21,98 @@ _EXPECTED_CONFLICT_RE = re.compile(
 )
 
 
-def _git_unmerged_paths(root) -> Dict[str, Set[str]]:
-    raw = git(root, "ls-files", "-u", "-z", no_optional_locks=True)
-    result: Dict[str, Set[str]] = {}
-    for record in raw.split(b"\0"):
-        if record and b"\t" in record:
+def verify_svn_source(
+    repo: Path,
+    svn_path: Path,
+    deltas: List[FileDelta],
+    owners: Dict[str, str],
+    manifest: dict,
+) -> Dict[str, str]:
+    """Verify SVN source identity, External topology, and affected-file BASE bytes against baseline R.
+
+    Returns `{rel_path: mode_str}` for paths present in `baseline` so file modes (e.g. 100755)
+    are preserved when building the transfer commit on top of `baseline`.
+    """
+    baseline = manifest["git_commit"]
+    expected = {entry["path"]: entry for entry in manifest["sources"]}
+    used_owners = {"."}
+    for delta in deltas:
+        owner = owners[delta.path]
+        used_owners.add(owner)
+        expected_owner = svn_api.longest_owner(delta.path, expected)
+        if expected_owner != owner:
+            raise Error(
+                f"SVN source topology differs from current baseline at '{delta.path}': "
+                f"baseline expects '{expected_owner}', SVN resolves to '{owner}'"
+            )
+    for owner in sorted(used_owners):
+        if owner not in expected:
+            raise Error(f"SVN external '{owner}' is not in current baseline; run 'svnwt sync' first")
+        reference = expected[owner]
+        try:
+            actual = svn_api.wc_root_info(svn_path / owner)
+        except (Error, OSError, ValueError) as exc:
+            raise Error(f"Cannot verify SVN source identity at '{owner}': {exc}") from exc
+        if not actual.get("url") or not actual.get("repository_uuid"):
+            raise Error(f"Cannot verify SVN source identity at '{owner}'")
+        mismatch = svn_api.identity_mismatch(
+            actual["url"], actual["repository_uuid"], reference["url"], reference["repository_uuid"]
+        )
+        if mismatch:
+            if owner == ".":
+                raise Error(f"SVN working copy {mismatch} differs from current baseline")
+            raise Error(f"SVN external identity mismatch at '{owner}': {mismatch} differs from current baseline")
+
+    query_paths = set()
+    for delta in deltas:
+        query_paths.add(delta.path)
+        query_paths.update(parent_paths(delta.path))
+
+    entries = {}
+    for chunk in chunk_args(sorted(query_paths)):
+        raw = git(repo, "ls-tree", "-z", baseline, "--", *chunk, no_optional_locks=True)
+        for record in raw.split(b"\0"):
+            if not record or b"\t" not in record:
+                continue
             meta, path_bytes = record.split(b"\t", 1)
             fields = meta.split()
-            stage = fields[2].decode("ascii", "replace") if len(fields) >= 3 else ""
-            rel = path_bytes.decode("utf-8", "replace")
-            result.setdefault(rel, set()).add(stage)
-    return result
+            if len(fields) < 3:
+                continue
+            mode = fields[0].decode("ascii", "replace")
+            kind = fields[1].decode("ascii", "replace")
+            oid = fields[2].decode("ascii", "replace")
+            entries[path_bytes.decode("utf-8", "replace")] = (kind, mode, oid)
+
+    blob_oids = [
+        entries[delta.path][2]
+        for delta in deltas
+        if delta.before is not None and delta.path in entries and entries[delta.path][0] == "blob"
+    ]
+    fetched = blobs(repo, blob_oids) if blob_oids else {}
+
+    mismatched = []
+    base_modes = {}
+    for delta in deltas:
+        if any((anc := entries.get(parent)) is not None and anc[0] != "tree" for parent in parent_paths(delta.path)):
+            mismatched.append(delta.path)
+            continue
+        entry = entries.get(delta.path)
+        if delta.before is None:
+            if entry is not None:
+                mismatched.append(delta.path)
+        else:
+            if entry is None or entry[0] != "blob" or fetched[entry[2]] != delta.before:
+                mismatched.append(delta.path)
+            else:
+                base_modes[delta.path] = entry[1]
+
+    if mismatched:
+        sample = ", ".join(sorted(mismatched)[:5])
+        raise Error(
+            f"SVN source BASE differs from current baseline ({baseline[:12]}) for: {sample}; "
+            f"run 'svnwt sync' (and 'svnwt update <worktree>' if targeting an existing worktree) first"
+        )
+    return base_modes
 
 
 def _git_conflict_type_from_stages(stages: Set[str]) -> str:
@@ -49,7 +134,7 @@ def _staged_paths(root: Path) -> Set[str]:
 def _find_git_target_case_collision(root: Path, files: List[str]) -> Optional[Tuple[str, str]]:
     if not files or not is_case_insensitive(root, is_svn=False):
         return None
-    collision = _find_disk_case_collision(root, files)
+    collision = find_disk_case_collision(root, files)
     if collision is not None:
         return collision
     # Also check Git index casing for all affected directory prefixes and leaf paths
@@ -141,24 +226,6 @@ def _find_target_obstructions(root: Path, files: List[str]) -> Tuple[List[str], 
     return sorted(set(parent_obstructed)), sorted(set(dir_obstructed))
 
 
-def _find_ignored_conflicts(root: Path, files: List[str]) -> Optional[str]:
-    if not files:
-        return None
-    ignored = [
-        p.decode("utf-8", "replace")
-        for p in git(
-            root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", no_optional_locks=True
-        ).split(b"\0")
-        if p
-    ]
-    if not ignored:
-        return None
-    conflict = find_path_conflict(ignored, files, ignore_case=is_case_insensitive(root, is_svn=False))
-    if conflict is not None:
-        return f"error: {conflict}: transfer would overwrite a local ignored file in the target worktree"
-    return None
-
-
 def _validate_git_target_text_files(root: Path, files: List[str]) -> Optional[str]:
     if not files:
         return None
@@ -188,7 +255,7 @@ def _validate_git_target_text_files(root: Path, files: List[str]) -> Optional[st
     return None
 
 
-def _git_target_issue(root: Path, files: List[str]) -> Optional[str]:
+def check_target(root: Path, files: List[str]) -> Optional[str]:
     case_collision = _find_git_target_case_collision(root, files)
     if case_collision is not None:
         actual_rel, expected_rel = case_collision
@@ -202,15 +269,15 @@ def _git_target_issue(root: Path, files: List[str]) -> Optional[str]:
         sample = ", ".join(dir_obstructions[:5])
         return f"error: {sample}: target path is obstructed by a directory in the target worktree"
 
-    ignored_issue = _find_ignored_conflicts(root, files)
-    if ignored_issue:
-        return ignored_issue
+    ignored = find_ignored_path_conflict(root, files)
+    if ignored is not None:
+        return f"error: {ignored}: transfer would overwrite a local ignored file in the target worktree"
 
     return _validate_git_target_text_files(root, files)
 
 
 def _diagnostics(result) -> str:
-    return "\n".join(_decode_output(stream).strip() for stream in (result.stderr, result.stdout) if stream.strip())
+    return "\n".join(decode_output(stream).strip() for stream in (result.stderr, result.stdout) if stream.strip())
 
 
 def _is_expected_conflict_line(line: str, commit_oid: str) -> bool:
@@ -219,12 +286,12 @@ def _is_expected_conflict_line(line: str, commit_oid: str) -> bool:
 
 
 def _build_transfer_commit(
-    project, baseline: str, deltas: List[FileDelta], base_modes: Dict[str, str]
+    repo: Path, meta_dir: Path, baseline: str, deltas: List[FileDelta], base_modes: Dict[str, str]
 ) -> str:
-    with tempfile.TemporaryDirectory(dir=project.meta, prefix="idx-") as tmp_dir:
+    with tempfile.TemporaryDirectory(dir=meta_dir, prefix="idx-") as tmp_dir:
         tmp_index = Path(tmp_dir) / "index"
         idx_env = {"GIT_INDEX_FILE": str(tmp_index)}
-        git(project.repo, "read-tree", baseline, extra_env=idx_env)
+        git(repo, "read-tree", baseline, extra_env=idx_env)
 
         oid_by_content: Dict[bytes, str] = {}
         cacheinfo_entries: List[Tuple[str, str, str]] = []
@@ -235,7 +302,7 @@ def _build_transfer_commit(
             else:
                 oid = oid_by_content.get(delta.after)
                 if oid is None:
-                    oid = git(project.repo, "hash-object", "-w", "--stdin", data=delta.after).decode().strip()
+                    oid = git(repo, "hash-object", "-w", "--stdin", data=delta.after).decode().strip()
                     oid_by_content[delta.after] = oid
                 mode = base_modes.get(delta.path, "100644")
                 cacheinfo_entries.append((mode, oid, delta.path))
@@ -246,40 +313,36 @@ def _build_transfer_commit(
             entry_args = ["--cacheinfo", mode, oid, rel]
             entry_chars = sum(len(a) + 1 for a in entry_args)
             if batch_args and (len(batch_args) >= 120 or batch_chars + entry_chars > 12000):
-                git(project.repo, "update-index", "--add", *batch_args, extra_env=idx_env)
+                git(repo, "update-index", "--add", *batch_args, extra_env=idx_env)
                 batch_args, batch_chars = [], 0
             batch_args.extend(entry_args)
             batch_chars += entry_chars
         if batch_args:
-            git(project.repo, "update-index", "--add", *batch_args, extra_env=idx_env)
+            git(repo, "update-index", "--add", *batch_args, extra_env=idx_env)
 
         for chunk in chunk_args(removed_paths):
-            git(project.repo, "update-index", "--force-remove", "--", *chunk, extra_env=idx_env)
+            git(repo, "update-index", "--force-remove", "--", *chunk, extra_env=idx_env)
 
-        tree_oid = git(project.repo, "write-tree", extra_env=idx_env).decode().strip()
+        tree_oid = git(repo, "write-tree", extra_env=idx_env).decode().strip()
         commit_oid = git(
-            project.repo, "commit-tree", tree_oid, "-p", baseline, "-m", _TRANSFER_COMMIT_SUBJECT,
+            repo, "commit-tree", tree_oid, "-p", baseline, "-m", _TRANSFER_COMMIT_SUBJECT,
             extra_env=idx_env,
         ).decode().strip()
     return commit_oid
 
 
-def apply_to_worktree(project, root: Path, deltas: List[FileDelta], baseline: str, base_modes: Dict[str, str], transfer):
-    files = transfer.files
-    # create --from-svn starts the group before creating the worktree.
-    group = transfer.current or transfer.prepare(".", files)
-    transfer.current = group
-    issue = _git_target_issue(root, files)
-    if issue:
-        transfer.fail(issue)
-        return
-    if transfer.dry_run:
-        transfer.finish(group)
-        return
-
+def apply_group(
+    repo: Path,
+    meta_dir: Path,
+    root: Path,
+    deltas: List[FileDelta],
+    baseline: str,
+    base_modes: Dict[str, str],
+    files: List[str],
+    group: GroupResult,
+) -> None:
     # The temporary index writes objects into the shared repository.
-    transfer.begin(group)
-    commit_oid = _build_transfer_commit(project, baseline, deltas, base_modes)
+    commit_oid = _build_transfer_commit(repo, meta_dir, baseline, deltas, base_modes)
     with phase(f"Apply {len(files)} changed files via Git cherry-pick"):
         # merge.renames alone can still redirect exact renames under ort.
         # Disable directory relocation explicitly, including local config overrides.
@@ -288,24 +351,25 @@ def apply_to_worktree(project, root: Path, deltas: List[FileDelta], baseline: st
             "cherry-pick", "--no-commit", "--strategy=recursive", "-Xno-renames", commit_oid,
             extra_env={"LC_ALL": "C", "LANG": "C"}, progress=True,
         )
-    # Save diagnostics before querying the index: the query itself may fail.
+    # If index inspection fails, retain the original native diagnostic.
     diagnostics = _diagnostics(res)
-    if res.returncode:
-        group.reason = diagnostics or f"git cherry-pick exited with code {res.returncode}"
-    after = _git_unmerged_paths(root)
-    for path in sorted(after):
-        group.conflicts.append({"path": path, "type": _git_conflict_type_from_stages(after[path])})
+    try:
+        after = unmerged_paths(root)
+        for path, stages in after.items():
+            group.record_conflict(path, _git_conflict_type_from_stages(stages))
+        # Identical edits may already be in HEAD, so a subset is legitimate.
+        unexpected = (_staged_paths(root) | set(after)).difference(files)
+    except (Exception, KeyboardInterrupt):
+        if res.returncode:
+            group.add_reason(diagnostics or f"git cherry-pick exited with code {res.returncode}")
+        raise
     errors = any(
         line.lstrip().startswith(("fatal:", "error:", "BUG:"))
         and not _is_expected_conflict_line(line.lstrip(), commit_oid)
         for line in diagnostics.splitlines()
     )
-    # Identical edits may already be in HEAD, so a subset is legitimate.
-    unexpected = (_staged_paths(root) | set(after)).difference(files)
+    native_conflict = after and res.returncode == 1 and not errors
+    if (errors or res.returncode or after) and (unexpected or not native_conflict):
+        group.add_reason(diagnostics or f"Unexpected git cherry-pick result (exit {res.returncode})")
     if unexpected:
         group.add_reason("Unexpected paths outside the transfer: " + ", ".join(sorted(unexpected)))
-    elif after and res.returncode == 1 and not errors:
-        group.reason = None
-    elif errors or res.returncode or group.conflicts:
-        group.reason = diagnostics or f"Unexpected git cherry-pick result (exit {res.returncode})"
-    transfer.finish(group)

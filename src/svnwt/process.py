@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+import time
 from dataclasses import dataclass
 import os
 import shutil
@@ -61,7 +63,7 @@ def write_progress(text):
         pass
 
 
-def _decode_output(raw):
+def decode_output(raw):
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -92,9 +94,9 @@ def run_capture(args, cwd=None, data=None, extra_env=None, progress=False):
         raise Error(str(exc)) from exc
     if progress:
         if result.stdout:
-            write_progress(_decode_output(result.stdout))
+            write_progress(decode_output(result.stdout))
         if result.stderr:
-            write_progress(_decode_output(result.stderr))
+            write_progress(decode_output(result.stderr))
     return CommandResult(result.returncode, result.stdout, result.stderr)
 
 
@@ -122,7 +124,7 @@ def run(args, cwd=None, data=None, ok=(0,), progress=False, label=None, extra_en
                     raise
                 if child.returncode not in ok:
                     raise Error(
-                        f"{name} failed: {_decode_output(bytes(tail)).strip()}",
+                        f"{name} failed: {decode_output(bytes(tail)).strip()}",
                         summary=f"{name} failed with exit code {child.returncode}; see command output above",
                     )
                 return bytes(tail)
@@ -133,32 +135,36 @@ def run(args, cwd=None, data=None, ok=(0,), progress=False, label=None, extra_en
     except OSError as exc:
         raise Error(str(exc)) from exc
     if result.returncode not in ok:
-        detail = _decode_output(result.stderr or result.stdout).strip()
+        detail = decode_output(result.stderr or result.stdout).strip()
         raise Error(f"{name} failed: {detail}" if detail else f"{name} failed with exit code {result.returncode}")
     return result.stdout
 
 
-def _git_command(args, *, no_optional_locks=False):
+def _git_command(args, *, no_optional_locks=False, developer=False):
     prefix = ["git", "--no-optional-locks"] if no_optional_locks else ["git"]
+    if not developer:
+        prefix.extend(["-c", "core.hooksPath=", "-c", "commit.gpgSign=false"])
+        if args and args[0] in {"commit", "commit-tree"}:
+            # Role-specific Git configuration takes precedence over user.name and user.email.
+            for role in ("author", "committer"):
+                prefix.extend(["-c", f"{role}.name=svnwt", "-c", f"{role}.email=svnwt@localhost"])
     return [
         *prefix, "-c", "core.autocrlf=false", "-c", "core.quotePath=false",
-        "-c", "core.hooksPath=", "-c", "core.longpaths=true",
-        "-c", "commit.gpgSign=false", "-c", "color.ui=false",
+        "-c", "core.longpaths=true", "-c", "color.ui=false",
         "-c", "color.diff=false", "-c", "color.status=false",
         "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
         "-c", "core.commentChar=#", "-c", "merge.ff=true",
-        "-c", "user.name=svnwt", "-c", "user.email=svnwt@localhost",
         *args,
     ]
 
 
-def git(cwd, *args, data=None, ok=(0,), progress=False, no_optional_locks=False, extra_env=None):
+def git(cwd, *args, data=None, ok=(0,), progress=False, no_optional_locks=False, extra_env=None, developer=False):
     label = f"git {args[0]}" if args else "git"
     env = dict(extra_env or {})
     if no_optional_locks:
         env["GIT_OPTIONAL_LOCKS"] = "0"
     return run(
-        _git_command(args, no_optional_locks=no_optional_locks),
+        _git_command(args, no_optional_locks=no_optional_locks, developer=developer),
         cwd, data, ok, progress=progress, label=label, extra_env=env or None,
     )
 
@@ -239,3 +245,16 @@ def blobs(root, identifiers):
         result[identifier] = payload[end + 1:end + 1 + size]
         offset = end + size + 2
     return result
+
+
+@contextmanager
+def phase(message):
+    started = time.monotonic()
+    write_progress(f"[svnwt] {message} ...\n")
+    try:
+        yield
+    except BaseException:
+        write_progress(f"[svnwt] failed after {time.monotonic() - started:.1f}s: {message}\n")
+        raise
+    else:
+        write_progress(f"[svnwt] done in {time.monotonic() - started:.1f}s: {message}\n")

@@ -1,6 +1,6 @@
 # 子系统：并发与异常处理
 
-涉及模块：`src/svnwt/project.py`、`src/svnwt/patch.py`、`src/svnwt/svn_merge.py`、`src/svnwt/git_apply.py`、`src/svnwt/svn.py`、`src/svnwt/cli.py`。
+`locks.py` 提供操作系统锁。`baseline.py`、`worktree.py`、`maintenance.py` 和 `exchange.py` 的公开写入口负责按下表取锁，已持锁的步骤通过 `sync_locked`、`create_locked` 等复用。CLI 不重复取锁。传递入口在锁内通过 `Transfer.run_group` 记录执行事实。清理及释放锁后，`Transfer` 汇总结果。释放失败时保留原有原因、已完成的组与动作。
 
 ## OS 内核锁模型
 
@@ -17,6 +17,8 @@
 - 进程被强制终止时由操作系统内核自动释放文件锁，免除僵尸锁与手工删锁。
 - 锁顺序保持全局一致：`project.lock` 永远先于工作区锁（`svn.lock` / `wt-<name>.lock`），`merge` 按字典序获取双工作区锁且不申请 `project.lock`，杜绝死锁。
 - 工具锁仅协调 `svnwt` 进程之间；运行写命令期间应暂停编辑器或原生 `git` / `svn` 命令对同一目标的并发写入。
+
+打开项目与获得锁是两个读取时点。正式 `merge` 先核对方向和名称，按名称排序拿齐两端锁后读取一次登记，用于定位工作区与确认基线对齐。等待期间如果工作区已移除，拒绝操作。只读 `diff` 用同一份登记定位工作区并推导基点。现场目录和 Git 引用仍可能变化，无法继续读取时正常退出并报告原因。
 
 ## 原子落盘、只读预演与中断处理
 

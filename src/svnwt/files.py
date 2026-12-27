@@ -4,10 +4,10 @@ import shutil
 import stat
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
-from .config import contained, is_link, is_relative_to
-from .process import Error, git
+from .config import Project, is_link, is_relative_to
+from .process import Error, chunk_args, git
 
 
 def atomic_write_bytes(path, content):
@@ -72,33 +72,27 @@ def render_git_exclude_content(local_patterns=()):
     return "\n".join(lines).encode("utf-8")
 
 
-def assert_no_nested_vcs(root, *, allow_root_git_file=True, allow_links=True, subject="Worktree"):
-    """Refuse removal if nested .git/.svn/.svnwt metadata, disallowed links, or unreadable dirs exist."""
+def assert_no_nested_vcs(root):
+    """Refuse removal of nested repositories or unreadable directories."""
     root_path = Path(root)
-    if not allow_links and is_link(root_path):
-        raise Error(f"{subject} path is a symbolic link or junction ({root_path}); removal refused")
 
     def _on_error(exc):
-        raise Error(f"Cannot inspect directory while checking {subject.lower()} safety: {exc}") from exc
+        raise Error(f"Cannot inspect directory while checking worktree safety: {exc}") from exc
 
     for parent, dirs, files in os.walk(root_path, followlinks=False, onerror=_on_error):
         parent_path = Path(parent)
         for name in (*dirs, *files):
             candidate = parent_path / name
-            if not allow_links and is_link(candidate):
-                rel = candidate.relative_to(root_path).as_posix()
-                raise Error(f"{subject} contains a symbolic link or junction ({rel}); removal refused")
             if name.casefold() in {".git", ".svn", ".svnwt"}:
                 if (
-                    allow_root_git_file
-                    and parent_path == root_path
+                    parent_path == root_path
                     and name == ".git"
                     and not is_link(candidate)
                     and candidate.is_file()
                 ):
                     continue
                 rel = candidate.relative_to(root_path).as_posix()
-                raise Error(f"{subject} contains nested version-control metadata ({rel}); removal refused")
+                raise Error(f"Worktree contains nested version-control metadata ({rel}); removal refused")
         dirs[:] = [name for name in dirs if not is_link(parent_path / name)]
 
 
@@ -128,19 +122,12 @@ def rmtree_readonly(path):
     shutil.rmtree(target, onerror=_on_error)
 
 
-def write_tree(root, files):
-    for relative, content in files.items():
-        path = contained(root, relative)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-
-
 def init_git(root):
     git(root, "init", "--initial-branch=main")
     configure_git(root)
 
 
-def _safe_git_info_path(root, name):
+def safe_git_info_path(root, name):
     git_dir = root / ".git"
     info_dir = git_dir / "info"
     target = info_dir / name
@@ -154,13 +141,34 @@ def _safe_git_info_path(root, name):
 
 def configure_git(root):
     # Keep source .gitattributes from changing snapshot bytes or running filters without overriding user diff/merge.
-    attributes = _safe_git_info_path(root, "attributes")
+    attributes = safe_git_info_path(root, "attributes")
     atomic_write_bytes(
         attributes,
         b"* -text -eol -filter -ident -working-tree-encoding\n",
     )
-    exclude = _safe_git_info_path(root, "exclude")
+    exclude = safe_git_info_path(root, "exclude")
     atomic_write_bytes(exclude, render_git_exclude_content())
+
+
+def managed_exclude_path(project: Project) -> Path:
+    if is_link(project.meta):
+        raise Error(f"Links are unsupported in managed Git exclude path: {project.meta}")
+    return safe_git_info_path(project.repo, "exclude")
+
+
+def render_excludes(project: Project, ignores) -> None:
+    atomic_write_bytes(managed_exclude_path(project), render_git_exclude_content(ignores))
+
+
+def assert_excludes_synced(project: Project, ignores) -> None:
+    expected = render_git_exclude_content(ignores)
+    exclude_path = managed_exclude_path(project)
+    actual = exclude_path.read_bytes() if exclude_path.is_file() else None
+    if actual != expected:
+        raise Error(
+            "Managed Git exclude file is out of sync with state.json; "
+            "run 'svnwt sync' to re-render exclude rules before continuing"
+        )
 
 
 def text_change(before, after):
@@ -172,26 +180,6 @@ def text_change(before, after):
                 content.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise Error("Only UTF-8 text changes are supported in this MVP") from exc
-
-
-def changes(before, after):
-    result = {}
-    for path in sorted(before.keys() | after.keys()):
-        old, new = before.get(path), after.get(path)
-        if old != new:
-            text_change(old, new)
-            result[path] = (old, new)
-    return result
-
-
-def clear_code(root):
-    for path in root.iterdir():
-        if path.name == ".git":
-            continue
-        if path.is_dir():
-            shutil.rmtree(path)
-        else:
-            path.unlink()
 
 
 class PathSelection:
@@ -227,6 +215,19 @@ def is_case_insensitive(root, *, is_svn=False):
     ).decode().strip() == "true"
 
 
+def ancestors_top_down(rel_path: str) -> List[str]:
+    parts = rel_path.split("/")
+    return ["/".join(parts[:depth]) for depth in range(1, len(parts))]
+
+
+def parent_paths(rel_path: str) -> List[str]:
+    return list(reversed(ancestors_top_down(rel_path)))
+
+
+def path_and_ancestors(rel_path: str) -> List[str]:
+    return [rel_path, *parent_paths(rel_path), "."]
+
+
 def find_path_conflict(candidates, existing, *, ignore_case=False):
     norm = str.casefold if ignore_case else (lambda value: value)
     exact = set()
@@ -236,9 +237,7 @@ def find_path_conflict(candidates, existing, *, ignore_case=False):
         if not item:
             continue
         exact.add(item)
-        parent = item
-        while "/" in parent:
-            parent = parent.rsplit("/", 1)[0]
+        for parent in parent_paths(item):
             if parent in ancestors:
                 break
             ancestors.add(parent)
@@ -250,12 +249,38 @@ def find_path_conflict(candidates, existing, *, ignore_case=False):
             continue
         if item in exact or item in ancestors:
             return raw
-        parent = item
-        while "/" in parent:
-            parent = parent.rsplit("/", 1)[0]
-            if parent in exact:
-                return raw
+        if any(parent in exact for parent in parent_paths(item)):
+            return raw
     return None
+
+
+def find_ignored_path_conflict(root: Path, incoming: List[str]) -> Optional[str]:
+    if not incoming:
+        return None
+    ignored = [
+        p.decode("utf-8", "replace")
+        for p in git(
+            root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", no_optional_locks=True
+        ).split(b"\0")
+        if p
+    ]
+    if not ignored:
+        return None
+    return find_path_conflict(ignored, incoming, ignore_case=is_case_insensitive(root, is_svn=False))
+
+
+def unmerged_paths(root: Path, selectors=()) -> Dict[str, Set[str]]:
+    result: Dict[str, Set[str]] = {}
+    for chunk in chunk_args(selectors) if selectors else [()]:
+        raw = git(root, "ls-files", "-u", "-z", "--", *chunk, no_optional_locks=True)
+        for record in raw.split(b"\0"):
+            if record and b"\t" in record:
+                meta, path_bytes = record.split(b"\t", 1)
+                fields = meta.split()
+                stage = fields[2].decode("ascii", "replace") if len(fields) >= 3 else ""
+                rel = path_bytes.decode("utf-8", "replace")
+                result.setdefault(rel, set()).add(stage)
+    return result
 
 
 def _scan_dir_case_map(parent: Path, cache: Dict[Path, Dict[str, List[str]]]) -> Dict[str, List[str]]:
@@ -275,7 +300,7 @@ def _scan_dir_case_map(parent: Path, cache: Dict[Path, Dict[str, List[str]]]) ->
     return entries
 
 
-def _find_disk_case_collision(root: Path, rel_paths: List[str]) -> Optional[Tuple[str, str]]:
+def find_disk_case_collision(root: Path, rel_paths: List[str]) -> Optional[Tuple[str, str]]:
     cache: Dict[Path, Dict[str, List[str]]] = {}
     for rel in rel_paths:
         parts = Path(rel).parts
@@ -296,3 +321,28 @@ def _find_disk_case_collision(root: Path, rel_paths: List[str]) -> Optional[Tupl
             if idx < len(parts) - 1 and not cur_dir.is_dir():
                 break
     return None
+
+
+def hidden_index_flags(root: Path, selectors=()) -> List[str]:
+    """Return special index entries within the caller's literal selection."""
+    flagged = set()
+    for chunk in chunk_args(selectors) if selectors else [()]:
+        raw = git(root, "ls-files", "-v", "-z", "--", *chunk, no_optional_locks=True)
+        for record in raw.split(b"\0"):
+            if record and not record.startswith(b"H "):
+                flagged.add(record[2:].decode("utf-8", "replace"))
+    return sorted(flagged)
+
+
+def git_path(repo_or_wt, name):
+    path = Path(git(repo_or_wt, "rev-parse", "--git-path", name, no_optional_locks=True).decode().strip())
+    return path if path.is_absolute() else repo_or_wt / path
+
+
+def assert_no_git_operation(path, *, allow=()):
+    allowed = set(allow)
+    for operation in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"):
+        if operation in allowed:
+            continue
+        if git_path(path, operation).exists():
+            raise Error("Finish the existing Git operation before running this command")

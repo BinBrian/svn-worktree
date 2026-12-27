@@ -50,7 +50,6 @@
 
 - 受影响路径的版本类型、删除范围、文本保护、缺失文件和改空授权见 [SVN 合并回归](../tests/test_svn_merge_safety.py)。
 - 保留文件恢复、预演与正式冲突、异常证据保留、Windows 长路径清理使用独立临时工作副本验证。恢复失败时检查 `reason` 指向的同目录副本。
-- 评测命令识别区分项目目录名、原生 `svn merge` 和 `--dry-run`，见 [评测工具测试](../evals/test_run.py)。
 
 ## 本阶段的支持边界
 
@@ -80,15 +79,16 @@
 
 | 能力 | 最终契约 |
 | --- | --- |
-| `worktree -> svn`（`merge <wt> svn`） | 要求 `W == R` 及本机 `svnadmin`；Foreign-Repository `svn merge`（固定 `payload/` 根一次性临时仓、用完即删、零 `svn:mergeinfo`）+ 前置 `unversioned` 编排（未受控父目录自动 `A`、未受控 `Add vs Add` 局部 `--no-auto-props` 预版本化转原生 `C`）+ 常规模式结构冲突整批前置拒绝（`warnings`）+ `--force` 显式放行结构动作（普通文本冲突保持原生 `C`，退出码 `3`） |
+| `worktree -> svn`（`merge <wt> svn`） | 要求 `W == R` 及本机 `svnadmin`。先规划全部组，再以一次性临时仓执行 Foreign-Repository `svn merge` 并核验。已有 `?` 文件须明确授权。`--force` 仅处理选中文件，禁止触碰忽略路径、替换目录及恢复受控父目录。保留原生 `C`，退出码 `3` |
 | `svn -> worktree`（`merge svn <wt>`） | 要求 `W == R`、目标 worktree 干净、局部核验受影响路径 `BASE == R`；临时索引构提交 + 原生 `git cherry-pick --no-commit`（Git 原生登记 `UU`/`AA`/`modify_delete` 冲突，退出码 `3`） |
 | `create --from-svn` | `svnwt create <name> [--sync] [--from-svn [--path ...]]`：前置校验非空与局部 `BASE == R` 后建仓并直接迁入选定 SVN 改动 |
 | `worktree -> worktree` | `svnwt merge` 显式拒绝（`status: "rejected"`，退出码 `1`）；各 worktree 共享 `.svnwt/repo` 与本地 `svnwt/<name>` 分支，直接使用原生 Git（`git merge svnwt/<source>`、`git cherry-pick`）或 `svnwt diff <source>` |
 | `--dry-run` | SVN 侧按计划拆分预演仓并调用原生 `svn merge --dry-run`（预测冲突返回 `conflicted`、退出码 `3`，零写入）；Git 侧返回只读执行计划与必要检查（`planned`，零对象库/索引写入，不建预演沙箱） |
 | 忽略规则 | 仅保留显式 `svnwt ignore list / add / remove`（持久化于 `.svnwt/state.json`，托管渲染 `.git/info/exclude`） |
-| `update` 闭环 | 保留 `svnwt update <name> --continue / --abort` |
+| `update` | 普通更新拒绝任何隐藏索引标志。`--continue` 和 `--abort` 只收尾基线合并，开发提交遵循操作者 Git 配置 |
+| `sync` 和 `status` | 仅修订号前进时保留同一快照与清单。schema 5 每个工作区仅存 `base`。查询区分登记与现状，有效基线不明时返回 `null` 和原因 |
 | 结果语义 | 双端统一为 `applied` / `conflicted`（退出码 `3`） / `rejected` / `incomplete`（及 Git 预演 `planned`），移除旧补丁字段 `rejected`/`reject_files`/`skipped`，增加 `force`/`forced`/`warnings` |
-| 明确不实现 | `worktree -> worktree` 的 `svnwt merge` 转发、树冲突临时仓暂留与惰性 GC（通过预版本化与结构冲突前置拦截消除树冲突）、`svn:ignore` 自动翻译、`remove --clean-ignored`、自动回滚与冲突解决命令 |
+| 明确不实现 | worktree 间转发、树冲突临时仓暂留、`svn:ignore` 自动翻译、`remove --clean-ignored`、自动回滚与冲突解决命令 |
 
 ### 已明确接受的原生边界
 
@@ -99,4 +99,4 @@
 
 ## 冻结范围之外的备选方向
 
-本阶段不扩展二进制、非 UTF-8 编码、SVN 属性、权限或重命名元数据支持。面向多模型 Coding Agent 的扩展评测留待后续评估。
+本阶段不扩展二进制、非 UTF-8 编码、SVN 属性、权限或重命名元数据支持。Agent 接入和运行环境由 Harbor 管理。项目维护 [18 个业务场景的执行评测](../evals/README.md)，验收要点见[评测清单](../evals/TODO.md)。
